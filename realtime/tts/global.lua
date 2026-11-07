@@ -385,7 +385,10 @@ function OPS.shuffle(d)
 end
 
 function OPS.button(d)
-  for _, id in ipairs({"kbStart", "kbReset", "kbRoll"}) do UI.setAttribute(id, "active", d.show and "true" or "false") end
+  -- All the buttons on the left (v2.2 added ROLL 3 DICE, ROUND 2 and END GAME; the video showed them, 2026-11-07).
+  for _, id in ipairs({"kbStart", "kbReset", "kbRoll", "kbRoll3", "kbSkip", "kbEnd"}) do
+    UI.setAttribute(id, "active", d.show and "true" or "false")
+  end
 end
 
 function OPS.spot(d)
@@ -420,6 +423,8 @@ local function rollOne(color, i, value, delay)
 end
 function OPS.roll(d)
   for k, i in ipairs(d.dice) do rollOne(d.color, i, d.values[k], (k - 1) * 0.04) end
+  -- d.three: last one done (ROLL 3 DICE): die 4 stays and glows red, as rollThree does in a game.
+  if d.three then glow(dieOf(d.color, 4), "Red", d.secs or 4) end
 end
 function OPS.keep(d)
   -- The dice that already show what the player needs glow in their colour.
@@ -479,8 +484,11 @@ function OPS.reveal(d)
   -- revealed from, passages lined up (build.py drew them that way).
   local p = cellPos(d.cell)
   -- d.id: a room card known by another name (the Integration Chamber is "special").
+  -- d.turn: quarter turns clockwise (v2.6: the printed rooms have their doorways drawn in, and plan.SHAPE turns
+  -- each one so they meet the rooms beside it).
+  local rot = d.turn and {x = 0, y = (180 + 90 * d.turn) % 360, z = 0} or nil
   takeCard(d.id or (d.cell[1] .. "," .. d.cell[2]), {x = p.x, y = 2.6, z = p.z}, function(card)
-    Wait.time(function() settle(card, {x = p.x, y = CARD_Y, z = p.z}, L.deck_s.room, d.color) end, 0.4)
+    Wait.time(function() settle(card, {x = p.x, y = CARD_Y, z = p.z}, L.deck_s.room, d.color, rot) end, 0.4)
   end)
   if d.token then
     Wait.time(function() OPS.token({id = d.token, cell = d.cell, color = d.color}) end, 1.4)
@@ -883,8 +891,7 @@ function OPS.place(d)
   glow(o, d.color, 3)
 end
 function OPS.round2(d)
-  -- Round 2 now, with the event d.event. (The tutorial still sends Rockfall's rocks in d.cells: v2.3 has no
-  -- Rockfall, so round 2 starts without a card; the tutorial needs re-planning.)
+  -- Round 2 now, with the event d.event (the tutorial: E8 Black Holes, whose tokens the script lays itself).
   ROUND2_EVENT = (d.event ~= "E1" and d.event ~= "E6") and d.event or nil
   round2()
 end

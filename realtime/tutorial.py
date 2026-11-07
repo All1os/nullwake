@@ -5,12 +5,15 @@
   python3 tutorial.py --record out.mov   also record the screen (macOS screencapture) while it plays
   python3 tutorial.py --cues cues.md     write what to say, second by second
 
-It follows the video script of the team's rules (2026-11-03, part 2): its 13 scenes in order, except that
-opening a room (scene 4) comes before moving (scene 3), because at the start no room is open to move into.
+It follows the video script of the team's rules (2026-11-03, part 2), brought up to the rules of v2.6 (GDD
+2026-11-05, component list 2026-11-07; re-planned 2026-11-07, Yavuz: "yeniden yap"): no treasure combinations
+(3 / 2 / 1 points), last one done rolls 3 dice, the Integration Chamber in the top 5 rooms (so it comes before the
+treasure scene), and round 2's event is Black Holes instead of the Rockfall that is gone. Opening a room comes
+before moving, because at the start no room is open to move into. The story and the map are in plan.py.
 On screen there is only the name of each part and the symbols it costs (Yavuz, 2026-10-19: the team talks
-over the video); what to say is the document's voiceover, in the cue sheet, corrected where it doesn't match
-the game: a room costs 2 Movement to open and 2 to enter, and there is no "special" symbol (Yavuz,
-2026-11-03: "eski oyundaki gibi"). The dice faces are set by this script so each rule is shown once.
+over the video); what to say is in the cue sheet. A room costs 2 Movement to open and 2 to enter, and there is
+no "special" symbol (Yavuz, 2026-11-03: "eski oyundaki gibi"). The dice faces are set by this script so each
+rule is shown once.
 """
 import argparse
 import json
@@ -21,6 +24,9 @@ import sys
 import threading
 import time
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import plan as P  # noqa: E402  the dungeon: which room goes where, in which layout and turn
 
 HEX = {"Red": "#E8574E", "Yellow": "#F2E64A", "Green": "#55D04B", "Blue": "#4FA3FF"}
 NAME = {"Red": "Bora", "Yellow": "Anastasya", "Green": "Amira", "Blue": "Esma"}
@@ -115,8 +121,8 @@ def faces(syms):
     return [rng.choice(FACE[s]) for s in syms]
 
 
-def roll(color, syms, dice=(1, 2, 3, 4)):
-    return {"op": "roll", "color": color, "dice": list(dice), "values": faces(syms)}
+def roll(color, syms, dice=(1, 2, 3, 4), three=False):
+    return {"op": "roll", "color": color, "dice": list(dice), "values": faces(syms), "three": three}
 
 
 def keep(color, *dice, secs=3, delay=0):
@@ -124,7 +130,9 @@ def keep(color, *dice, secs=3, delay=0):
 
 
 def reveal(color, cell, token=None, delay=0, rid=None):
-    d = {"op": "reveal", "color": color, "cell": list(cell), "token": token, "delay": delay}
+    # turn: the room lies as plan.SHAPE has it, so its drawn doorways meet the rooms beside it (v2.6).
+    d = {"op": "reveal", "color": color, "cell": list(cell), "token": token, "delay": delay,
+         "turn": P.SHAPE.get(tuple(cell), (0, 0))[1]}
     if rid:
         d["id"] = rid
     return d
@@ -183,7 +191,7 @@ step(2.0, {"op": "reset", "stage": True}, {"op": "button", "show": False}, {"op"
 step(6.0, cam("title"), cap("NULLWAKE", "NULLWAKE is a competitive exploration game. Players explore the station's rooms, fight "
                                         "monsters, collect treasures, and escape before time runs out."))
 step(4.5, cam("mats"), {"op": "deal"}, {"op": "glowtag", "tag": "mat", "secs": 4},
-     cap("SETUP", "Everyone sits at their own mat and takes 4 dice."))
+     cap("SETUP", "Two to four players. Everyone sits at their own mat and takes four dice."))
 step(4.5, cam("dungeon"), {"op": "pawns"}, cap("SAFE ZONE", "Every character starts in the Safe Zone."))
 step(4.5, cam("supply"), {"op": "shuffle"}, {"op": "glowtag", "tag": "token", "secs": 4},
      cap("SETUP", "The rooms are shuffled face down. Monster and treasure tokens wait next to them."))
@@ -212,8 +220,16 @@ step(4.0, cap("PASSAGES", "Passages must connect to passages. You cannot connect
 step(4.0, keep("Red", 3, 4), move("Red", (0, -1), delay=0.4),
      cap("MOVE", "Two more Movement: Bora moves into the room. You can only move through open passages.", "MM"))
 
+# --- last one done (GDD 11-05, "the punishment for 3 dice": kept after the playtests; on a real table players
+# raise a hand when they finish). Esma is the last this cycle, so she rolls 3 dice in the next one.
+step(4.0, cam("mats"), {"op": "spot", "color": "Blue", "secs": 4},
+     cap("HANDS UP", "When you finish your actions, raise your hand. The last player to finish..."))
+step(4.5, cam("mat", color="Blue", distance=11), roll("Blue", "MAG", dice=(1, 2, 3), three=True),
+     cap("3 DICE", "...rolls only three dice in the next cycle."))
+
 # --- scene 5: monster encounter
-step(3.0, roll("Red", "MMAG"), cap("NEXT CYCLE", "When everyone has finished, the next cycle begins."))
+step(3.0, cam("cell", cell=(0, -1), color="Red", distance=22), roll("Red", "MMAG"),
+     cap("NEXT CYCLE", "When everyone has finished, the next cycle begins."))
 step(4.5, keep("Red", 1, 2), reveal("Red", (0, -2), "m-strong-1", delay=0.4),
      cap("MONSTER", "Some rooms contain monsters.", "MM"))
 step(4.5, cam("cell", cell=(0, -2), distance=10), cap("3 HP", "Each monster has health. This Anomaly has 3 HP.", "AAA"))
@@ -231,42 +247,42 @@ step(4.5, keep("Red", 1), hit("Red", "m-strong-1", 1, delay=0.4),
 step(4.5, cam("mat", color="Red", distance=11), cap("3 POINTS", "An Anomaly gives 3 points. You don't have to fight every "
                                                                   "monster: you can look for another route."))
 
-# --- scene 7: treasure collection (Anastasya, the known moves faster)
-step(3.0, cam("cell", cell=(-1, 0), color="Yellow", distance=22), *act("Yellow", "reveal", (-1, 0), "t-module-1"),
-     cap("TREASURE", "Three types of treasure can be found in the station.", "MM"))
-step(2.5, *act("Yellow", "move", (-1, 0)))
-step(3.5, *act("Yellow", "take", "t-module-1"), cap("MODULE", "Two Magic take a treasure: a Module...", "GG"))
-step(2.5, cam("cell", cell=(-2, 0), color="Yellow", distance=22), *act("Yellow", "reveal", (-2, 0), "t-archive-1"))
-step(2.5, *act("Yellow", "move", (-2, 0)))
-step(3.0, *act("Yellow", "take", "t-archive-1"), cap("ARCHIVE", "...an Archive...", "GG"))
-step(2.5, *act("Yellow", "reveal", (-2, -1), "t-specimen-1"))
-step(2.5, *act("Yellow", "move", (-2, -1)))
-step(3.0, *act("Yellow", "take", "t-specimen-1"), cap("SPECIMEN", "...and a Specimen.", "GG"))
-step(7.0, cam("mat", color="Yellow", distance=12),
-     cap("COMBINATIONS", "Treasures give points alone or in combinations. Two Modules and one Archive give five points. "
-                         "Three Archives give four. A Module, an Archive and a Specimen give four."))
-step(3.5, cap("ONE EACH", "A single treasure counts in one combination only."))
-
-# --- scene 8: the special tile
+# --- scene 8 (before 7): the special tile. The chamber is the third room card (START GAME puts it in the top 5).
 step(3.0, cam("cell", cell=(0, 1), color="Green", distance=22), *act("Green", "reveal", (0, 1), None, "special"),
      cap("SPECIAL TILE", "Amira opens a special room: the Integration Chamber.", "MM"))
 step(5.0, cam("cell", cell=(0, 1), distance=9),
      cap("4 SLOTS", "It has four slots for special objects. They are linked to the special task of round two."))
-step(4.0, cap("OBJECTS", "The objects hide among the treasure tokens. Take one with two Magic now; you place it in round two."))
+step(2.5, cam("cell", cell=(0, 1), color="Green", distance=22), *act("Green", "move", (0, 1)))
+step(4.5, *act("Green", "take", "o-2"),
+     cap("OBJECTS", "Special objects have their own deck. Take one with two Magic now; you place it in round two.", "GG"))
+
+# --- scene 7: treasure collection (Anastasya, the known moves faster). v2.3: no combinations, 3 / 2 / 1 points.
+step(3.0, cam("cell", cell=(-1, 0), color="Yellow", distance=22), *act("Yellow", "reveal", (-1, 0), "t-module-1"),
+     cap("TREASURE", "Three types of treasure can be found in the station.", "MM"))
+step(2.5, *act("Yellow", "move", (-1, 0)))
+step(4.0, *act("Yellow", "take", "t-module-1"), cap("MODULE", "Two Magic take a treasure. A Module is worth three points.", "GG"))
+step(2.5, cam("cell", cell=(-2, 0), color="Yellow", distance=22), *act("Yellow", "reveal", (-2, 0), "t-archive-1"))
+step(2.5, *act("Yellow", "move", (-2, 0)))
+step(3.5, *act("Yellow", "take", "t-archive-1"), cap("ARCHIVE", "An Archive, two.", "GG"))
+step(2.5, *act("Yellow", "reveal", (-2, 1), "t-specimen-1"))
+step(2.5, *act("Yellow", "move", (-2, 1)))
+step(3.5, *act("Yellow", "take", "t-specimen-1"), cap("SPECIMEN", "A Specimen, one.", "GG"))
+step(5.0, cam("mat", color="Yellow", distance=12),
+     cap("ON ITS OWN", "Each treasure counts on its own. The side of your mat shows what everything is worth."))
 
 # --- scene 9: end of the first round (everyone at once, fast)
 R1 = {
-    "Red": [("reveal", (-1, -2), "o-4"), ("move", (-1, -2)), ("take", "o-4"), ("reveal", (-1, -1), "t-archive-2"),
-            ("move", (-1, -1)), ("take", "t-archive-2"),
-            # Bora ends round 1 in the Unregistered Sector (0,-1): no rock goes there, as a player stands in it.
-            ("move", (-1, -2)), ("move", (0, -2)), ("move", (0, -1))],
-    "Yellow": [("reveal", (-2, -2)), ("move", (-2, 0)), ("reveal", (-2, 1), "m-medium-1"), ("move", (-2, 1)), ("hit", "m-medium-1", 2),
-               ("move", (-2, 0)), ("move", (-1, 0)), ("reveal", (-1, 1), "o-3"), ("move", (-1, 1)), ("take", "o-3")],
-    "Green": [("move", (0, 1)), ("reveal", (1, 1), "o-2"), ("move", (1, 1)), ("take", "o-2"), ("reveal", (1, 2)), ("move", (0, 1)),
-              ("reveal", (0, 2), "m-weak-2"), ("move", (0, 2)), ("hit", "m-weak-2", 1)],
-    "Blue": [("reveal", (1, 0)), ("move", (1, 0)), ("reveal", (2, 0), "t-module-2"), ("move", (2, 0)), ("take", "t-module-2"),
-             ("reveal", (2, -1), "m-weak-1"), ("move", (2, -1)), ("hit", "m-weak-1", 1), ("reveal", (1, -1), "m-weak-3"),
-             ("move", (2, 0)), ("reveal", (2, 1), "o-1"), ("move", (2, 1)), ("take", "o-1")],
+    "Red": [("reveal", (-1, -2), "t-archive-2"), ("move", (-1, -2)), ("take", "t-archive-2"), ("take", "o-4"),
+            ("move", (0, -2)), ("move", (0, -1))],
+    # Anastasya stays in the far west with her three treasures: in round 2 she has the longest way home.
+    "Yellow": [("take", "o-3")],
+    "Green": [("reveal", (-1, 1), "m-medium-1"), ("move", (-1, 1)), ("hit", "m-medium-1", 2), ("move", (0, 1)),
+              ("reveal", (0, 2), "m-weak-3"), ("move", (0, 2)), ("hit", "m-weak-3", 1), ("move", (0, 1)),
+              ("reveal", (1, 1), "t-module-2"), ("move", (1, 1)), ("take", "t-module-2")],
+    # Esma leaves the Specimen at (1,0): the one room with treasure left, so round 2's black hole opens there.
+    "Blue": [("reveal", (1, 0), "t-specimen-2"), ("move", (1, 0)), ("reveal", (2, 0)), ("move", (2, 0)),
+             ("reveal", (2, -1), "m-weak-1"), ("move", (2, -1)), ("hit", "m-weak-1", 1), ("reveal", (1, -1), "m-medium-2"),
+             ("move", (1, -1)), ("hit", "m-medium-2", 2), ("take", "o-1"), ("move", (2, -1)), ("move", (2, 0))],
 }
 BEAT = 1.9
 beats = max(len(v) for v in R1.values())
@@ -283,24 +299,25 @@ for k in range(beats):
 step(4.5, {"op": "timer", "left": 300}, {"op": "banner", "text": "ROUND 1 OVER"},
      cap("ROUND 1 OVER", "The first round is complete. Now the hardest part begins: escaping from the station."))
 
-# --- scene 10: the event card
-ROCKS = [(1, 0), (-2, -2), (1, 2)]      # every Unregistered Sector but (0,-1), where Bora stands
-step(2.5, {"op": "banner"}, cam("event"), {"op": "round2", "cells": [list(c) for c in ROCKS]},
-     cap("EVENT", "At the beginning of the second round, an event card is revealed. This time, a rockfall."))
+# --- scene 10: the event card. Black Holes: the script lays them (only for the director; players do it by hand).
+step(2.5, {"op": "banner"}, cam("event"), {"op": "round2", "event": "E8"},
+     cap("EVENT", "At the beginning of the second round, an event card is revealed. This time: Black Holes."))
 step(3.0, {"op": "banner"})      # the round 2 banner lies over the card: off, so the card reads
 step(5.0, cam("dungeon"), {"op": "banner"},
-     cap("ROCKS", "Rocks fill every empty room, the Unregistered Sectors. Rooms with players, monsters, "
-                 "treasures and special objects stay free."))
-step(4.0, cap("BLOCKED", "Blocked rooms can no longer be used for movement, and no new rooms can be opened."))
+     cap("BLACK HOLES", "A black hole opens in every room that still has treasure. Each time you go through one, "
+                        "you lose a point."))
+step(3.5, cap("NO NEW ROOMS", "In round two, no new rooms can be opened."))
 
 # --- scene 11: escape
 R2 = {
     "Green": [("move", (0, 1)), ("place", "o-2", 2), ("move", (0, 0))],
     "Red": [("move", (0, 0)), ("move", (0, 1)), ("place", "o-4", 4), ("move", (0, 0))],
-    "Yellow": [("move", (-1, 0)), ("move", (0, 0)), ("move", (0, 1)), ("place", "o-3", 3), ("move", (0, 0))],
-    # Esma: two unlucky cycles, then the rocks at (1,0) send her the long way round (shown on its own beat).
-    "Blue": [("move", (2, 0)), ("wait",), ("wait",), ("blocked",), ("move", (2, -1)), ("move", (1, -1)), ("move", (0, -1)),
-             ("move", (0, 0)), ("move", (0, 1)), ("place", "o-1", 1)],
+    # Esma: unlucky for three cycles, then the short way home, through the black hole at (1,0) (its own beat).
+    "Blue": [("wait",), ("wait",), ("wait",), ("move", (1, 0)), ("move", (0, 0)), ("move", (0, 1)), ("place", "o-1", 1),
+             ("move", (0, 0))],
+    # Anastasya: the longest way, two bad rolls; she places her object one beat before 0:00.
+    "Yellow": [("wait",), ("wait",), ("move", (-2, 0)), ("move", (-1, 0)), ("move", (0, 0)), ("move", (0, 1)),
+               ("place", "o-3", 3)],
 }
 beats = max(len(v) for v in R2.values())
 for k in range(beats):
@@ -309,31 +326,34 @@ for k in range(beats):
         step(4.5, *cmds, {"op": "timer", "left": 300, "rate": 1, "run": True},
              cap("ESCAPE", "Now everyone must complete the special task and return to the Safe Zone."))
     elif k == 1:
-        step(4.5, *cmds, {"op": "timer", "rate": 11, "run": True},   # ~25 s of beats left: 5:00 runs out at the end
+        step(4.5, *cmds, {"op": "timer", "rate": 13, "run": True},   # ~23 s of beats left: 5:00 runs out at the end
              cap("PLACE IT", "Amira places her object in the Integration Chamber: her special task is completed."))
     elif k == 2:
         step(4.0, *cmds, cap("ESCAPED", "And she is back in the Safe Zone."))
     elif k == 3:
-        step(4.0, *cmds, cam("cell", cell=(2, 0), color="Blue", distance=22),
-             cap("DETOUR", "Esma's way home is blocked by rocks: she has to take the long way round."))
+        step(4.5, *cmds, cam("cell", cell=(1, 0), color="Blue", distance=22),
+             cap("BLACK HOLE", "Esma's shortest way home goes through a black hole. She takes it and loses one point."))
     elif k == 4:
-        step(BEAT, *cmds, cam("dungeon"), {"op": "nocaption"})
+        step(4.5, *cmds, cam("dungeon"), {"op": "spot", "color": "Yellow", "secs": 4},
+             cap("FAR AWAY", "Anastasya is far from home, and her dice were unlucky."))
+    elif k == 5:
+        step(BEAT, *cmds, {"op": "nocaption"})
     else:
         step(BEAT, *cmds)
 
 # --- scene 12: end of the game
 step(4.0, {"op": "timer", "left": 0}, {"op": "banner", "text": "TIME'S UP!"}, cap("TIME'S UP", "Time is up! Everyone stops."))
-ESC = [("Yellow", True, 6, "4 + 2"), ("Red", True, 4, "3 + 1"), ("Green", True, 1, "1"), ("Blue", False, 4, "")]
+ESC = [("Green", True, 6, "1 + 2 + 3"), ("Red", True, 5, "3 + 2"), ("Blue", True, 2, "1 + 2 - 1"), ("Yellow", False, 6, "")]
 step(6.5, {"op": "banner"},
      {"op": "score", "lines": [{"text": f"{NAME[c]}: " + ("escaped" if ok else "trapped, loses the points"),
                                 "hex": HEX[c] if ok else "#E28C24"} for c, ok, _, _ in ESC]},
      cap("ESCAPED?", "Players who completed the special task and are in the Safe Zone keep their points. "
-                     "Esma placed her object but didn't make it back: she loses hers."))
+                     "Anastasya placed her object but didn't make it back: she loses hers."))
 step(6.5, {"op": "score", "lines": [{"text": f"{NAME[c]}: " + (f"{p} point{'s' if p != 1 else ''} ({why})" if ok else "0 points"),
                                      "hex": HEX[c] if ok else "#E28C24"} for c, ok, p, why in ESC]},
-     cap("SCORE", "Count the saved points: monsters, plus treasure alone or in combinations."))
+     cap("SCORE", "Count the saved points: monsters plus treasures, minus one for each black hole."))
 # The score list goes away here: the winner banner sits in the middle of the screen, over its last line.
-step(4.5, cam("mat", color="Yellow", distance=12), {"op": "score"}, {"op": "banner", "text": "ANASTASYA WINS!"},
+step(4.5, cam("mat", color="Green", distance=12), {"op": "score"}, {"op": "banner", "text": "AMIRA WINS!"},
      cap("WINNER", "The player with the most saved points wins. A tie is a draw."))
 
 # --- scene 13: finale
@@ -397,8 +417,9 @@ def main():
         sys.exit("Tabletop Simulator is not running. Open it and load NULLWAKE (Games → Save & Load → prototipler).")
     if not version:
         sys.exit("TTS is running but the NULLWAKE save is not loaded.")
-    # The mouse goes to the left edge, off the table, so nothing on the table lights up under it.
-    subprocess.run(["swift", "-e", "import CoreGraphics; CGWarpMouseCursorPosition(CGPoint(x: 4, y: 760))"],
+    # The mouse goes onto TTS's top toolbar, left of its buttons: nothing on the table lights up or shows its tooltip
+    # under it (at the left edge it sat on a room card in some views, 2026-11-07), and the HD crop cuts that strip off.
+    subprocess.run(["swift", "-e", "import CoreGraphics; CGWarpMouseCursorPosition(CGPoint(x: 430, y: 40))"],
                    capture_output=True)
     rec = None
     if a.record:
