@@ -337,13 +337,16 @@ OBJ_SLOT_PX = [(128, 128), (384, 128), (128, 384), (384, 384)]
 ROOM_TURN = {}   # how many rooms of each kind are drawn so far: the variants a, b, c go in turn
 
 
-def room_img(kind, doors):
+def room_img(kind, doors, variant=None):
     files = art_files(f"room-{kind}")
     if files:
         # The team's room, doorways and all (v2.6): the doors argument no longer decides anything. The deck gets
-        # the same tiles as the printed game (variants in turn: a b c a ...), so the tutorial's planned doorways
-        # (plan.LINKS) don't match any more; the tutorial was already behind the rules.
-        i = ROOM_TURN.get(kind, 0); ROOM_TURN[kind] = i + 1
+        # the same tiles as the printed game (variants in turn: a b c a ...). The tutorial's rooms name their
+        # variant (plan.SHAPE, turned on the table by tutorial.py); the others take the variants left over.
+        if variant is None:
+            i = ROOM_TURN.get(kind, 0); ROOM_TURN[kind] = i + 1
+        else:
+            i = variant
         return save(art(f"room-{kind}", (TILE_PX, TILE_PX), i), f"room-{kind}-{i % len(files)}.png")
     # A station sector: graphite walls, steel floor plates with rivets (narrative §5: "matte metal").
     im = Image.new("RGB", (TILE_PX, TILE_PX), WALL)
@@ -723,8 +726,14 @@ def doors_of(cell):
 
 
 ROOM_IMG = {(0, 0): room_img("safe", ["N", "S", "E", "W"])}
+# The printed deck's layouts: each kind's variants a b c in turn (v2.6). The tutorial's rooms take theirs from
+# plan.SHAPE, and the spares below get the rest, so the deck holds the same tiles as the box.
+VARIANTS_LEFT = {k: [i % max(1, len(art_files(f"room-{k}"))) for i in range(n)] for k, n in ROOM_COUNT.items()}
 for cell, kind, _ in P.ROOMS:
-    ROOM_IMG[cell] = room_img(kind, doors_of(cell))
+    v = P.SHAPE.get(cell, (0, 0))[0] if art_files(f"room-{kind}") else None
+    if v is not None:
+        VARIANTS_LEFT[kind].remove(v)   # ValueError: the plan uses more of a layout than the printed deck has
+    ROOM_IMG[cell] = room_img(kind, doors_of(cell), v)
 # The rest of the stack (§3 step 3): random rooms with random passages, up to ROOM_COUNT. The special
 # objects room has at least two passages, as v1.1's trap rooms had, so it sits on a route.
 left = dict(ROOM_COUNT)
@@ -737,7 +746,8 @@ for kind, n in left.items():
         ds = [s for s in "NSEW" if rng.random() < 0.6]
         if len(ds) < 2:
             ds = ["N", "S"] if kind == "special" or not ds else ds
-        SPARE.append((room_img(kind, ds), kind))
+        v = VARIANTS_LEFT[kind].pop(0) if art_files(f"room-{kind}") else None
+        SPARE.append((room_img(kind, ds, v), kind))
 rng.shuffle(SPARE)
 
 # Rooms and tokens are cards in decks, so players draw from a deck instead of a tall pile of
