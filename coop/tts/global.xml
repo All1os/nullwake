@@ -1,0 +1,8 @@
+<!-- NULLWAKE v3: two buttons under TTS's top-left toolbar (Yavuz's place for table buttons since Kingbound). -->
+<Panel id="nwPanel" rectAlignment="UpperLeft" offsetXY="8 -410" width="270" height="136" color="#10161CE8" outline="#C8922E" outlineSize="2 2">
+  <VerticalLayout padding="10 10 8 8" spacing="6" childForceExpandHeight="false">
+    <Text id="nwStatus" fontSize="15" fontStyle="Bold" color="#E8ECEF" alignment="MiddleCenter" preferredHeight="30">Round 1  ·  18 Challenge Cards left</Text>
+    <Button id="nwSetup" onClick="setupGame" fontSize="16" fontStyle="Bold" color="#2B3440" textColor="#E8B04A" preferredHeight="40">SETUP GAME</Button>
+    <Button id="nwDraw" onClick="drawChallenge" fontSize="16" fontStyle="Bold" color="#B8332B" textColor="#FFFFFF" preferredHeight="40">DRAW CHALLENGE</Button>
+  </VerticalLayout>
+</Panel>

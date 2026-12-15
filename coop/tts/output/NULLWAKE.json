@@ -1,0 +1,4400 @@
+{
+ "SaveName": "NULLWAKE",
+ "EpochTime": 1797340038,
+ "Date": "12/15/2026 04:07:18 PM",
+ "VersionNumber": "v14.2.2",
+ "GameMode": "NULLWAKE",
+ "GameAuthor": "NULLWAKE team",
+ "GameDescription": "Cooperative sci-fi survival horror for 2-4 players.",
+ "Tags": [],
+ "Gravity": 0.5,
+ "PlayArea": 0.5,
+ "Table": "Table_RPG",
+ "Sky": "Sky_Regal",
+ "Note": "",
+ "Rules": "",
+ "Hands": {
+  "Enable": true,
+  "DisableUnused": false,
+  "Hiding": 0
+ },
+ "LuaScript": "-- NULLWAKE v3: the cooperative game (rulebook of December 2026). Written by build.py into the save.\n-- The table helps without playing for anyone: room tiles snap to the station grid and to quarter turns,\n-- SETUP GAME shuffles both decks (the Exit stays the bottom room tile), and DRAW CHALLENGE turns up the\n-- round's Challenge Card, applying the rulebook's rule for a card with no matching room: it goes back into\n-- the deck and another is drawn. Everything else (AP, HP, tokens, figures) the players move by hand,\n-- as on a real table.\nL = JSON.decode([==[{\"grid\": 3.65, \"room_deck\": [-21.2, 14.6], \"chal\": [11.2, 14.6], \"chal_show\": [15.0, 14.6], \"tokens\": {\"resource\": [-25.2, -15.6], \"flood\": [-23.4, -15.6], \"debris\": [-21.6, -15.6], \"blackhole\": [-19.8, -15.6], \"earthquake\": [-18.0, -15.6]}, \"token_name\": {\"resource\": \"Resource Token\", \"flood\": \"Flood Token\", \"debris\": \"Debris Token\", \"blackhole\": \"Black Hole Token\", \"earthquake\": \"Earthquake Token\"}, \"token_off\": 1.03, \"monster_home\": {\"Scraper\": [-25.0, -11.6], \"Anomaly\": [-23.2, -11.6], \"Carrier\": [-21.4, -11.6]}, \"chal_discard\": [18.8, 14.6], \"chal_total\": 18, \"station\": [23.0, 12.6], \"text\": {\"debris\": \"Place a Debris Token on every revealed Falling Debris Room. Anyone standing on or passing through one loses 3 HP. Its passages are blocked until the Miner clears them (2 AP).\", \"flood\": \"Place a Flood Token on every revealed Flood Room. Anyone standing on or passing through one loses 1 HP. The Soldier can swim across (2 AP).\", \"blackhole\": \"Place a Black Hole Token on every revealed Black Hole Room. Anyone standing on or passing through one loses 2 HP.\", \"earthquake\": \"Place an Earthquake Token on every revealed Earthquake Room. Anyone standing on or passing through one rolls the die: 1-3 lose 2 HP, 4-6 no damage.\", \"monster\": \"Place this monster's figure on the nearest free revealed Monster Room. During the next round it moves 1 room toward the nearest player after each player's turn; a player it reaches loses all HP. At the end of that round, discard the card and remove the monster.\"}, \"hearts\": {\"Soldier\": [[0.779, -14.779], [1.518, -14.779], [2.256, -14.779], [2.994, -14.779]], \"Miner\": [[-24.753, -1.025], [-24.753, -1.763], [-24.753, -2.542]], \"Doctor\": [[-1.041, 14.769], [-1.787, 14.769], [-2.534, 14.769]], \"Scout\": [[24.753, 1.025], [24.753, 1.763], [24.753, 2.542]]}, \"version\": \"3.0\"}]==])\nstate = {drawn = 0, round = 1, given = {}}\n-- One button press at a time. Global so a test can read it; it also clears itself after 4 seconds, so a\n-- callback that never comes can't lock the buttons for the rest of the game.\nNW_BUSY = false\nNW_TOKEN = {}\nlocal function setBusy()\n  NW_BUSY = true\n  local mine = {}\n  NW_TOKEN = mine\n  Wait.time(function() if NW_TOKEN == mine then NW_BUSY = false end end, 4)\nend\n\nfunction onSave() return JSON.encode(state) end\n\nfunction onLoad(saved)\n  if saved and saved ~= \"\" then\n    local ok, s = pcall(JSON.decode, saved)\n    if ok and type(s) == \"table\" and s.drawn then state = s end\n    state.round, state.given = state.round or 1, state.given or {}\n  end\n  updateStatus()\nend\n\n-- ------------------------------------------------------------ finding things\nlocal function near(p, q, r) return math.abs(p.x - q[1]) < r and math.abs(p.z - q[2]) < r end\n\n-- The deck or the single card lying at a place (a deck of one is a card in TTS).\nfunction pileAt(pos)\n  for _, o in ipairs(getObjects()) do\n    if (o.type == \"Deck\" or o.type == \"Card\") and near(o.getPosition(), pos, 1.4) then return o end\n  end\n  return nil\nend\n\nlocal function countAt(pos)\n  local p = pileAt(pos)\n  if not p then return 0 end\n  if p.type == \"Deck\" then return p.getQuantity() end\n  return 1\nend\n\nlocal function entriesOf(pile)\n  if pile.type == \"Deck\" then return pile.getObjects() end\n  return {{guid = pile.getGUID(), gm_notes = pile.getGMNotes(), name = pile.getName()}}\nend\n\nlocal function chalKind(notes) return (notes or \"\"):match(\"^chal:(%a+):\") end\n\n-- Room tiles revealed on the station: face-up room cards outside the decks, by kind.\nfunction revealedRooms()\n  local rooms = {}\n  for _, o in ipairs(getObjects()) do\n    if o.type == \"Card\" and not o.is_face_down then\n      local k = o.getGMNotes():match(\"^room:(%a+)\")\n      local p = o.getPosition()\n      if k and math.abs(p.x) <= L.station[1] and math.abs(p.z) <= L.station[2] then\n        rooms[k] = rooms[k] or {}\n        table.insert(rooms[k], o)\n      end\n    end\n  end\n  return rooms\nend\n\nlocal function figureOn(room)\n  local c = room.getPosition()\n  for _, o in ipairs(getObjects()) do\n    if o.hasTag(\"figure\") and near(o.getPosition(), {c.x, c.z}, L.grid / 2) then return true end\n  end\n  return false\nend\n\n-- The kinds a Challenge Card can match (rulebook p. 12): an Environmental Hazard needs a revealed tile of its type,\n-- a Monster card a free revealed Monster Tile, \"a free tile has no figure on it, even a fallen one\" (p. 14).\nfunction revealedKinds()\n  local kinds = {}\n  for k, list in pairs(revealedRooms()) do\n    if k == \"monster\" then\n      for _, r in ipairs(list) do\n        if not figureOn(r) then kinds.monster = true end\n      end\n    else\n      kinds[k] = true\n    end\n  end\n  return kinds\nend\n\n-- ------------------------------------------------------------ room tokens\n-- A token goes in the room's corner (a wall, never a corridor), so the figures in the middle stay visible.\nlocal function tokenPile(kind)\n  for _, o in ipairs(getObjects()) do\n    if o.getName() == L.token_name[kind] and near(o.getPosition(), L.tokens[kind], 0.9) then return o end\n  end\n  return nil\nend\n\nlocal function hasToken(room, kind)\n  local c = room.getPosition()\n  for _, o in ipairs(getObjects()) do\n    if o.getName() == L.token_name[kind] and near(o.getPosition(), {c.x, c.z}, L.grid / 2) then return true end\n  end\n  return false\nend\n\n-- Take one token of a kind onto a room. False when the pile is empty.\nlocal function placeToken(kind, room)\n  local pile = tokenPile(kind)\n  if not pile then return false end\n  local c = room.getPosition()\n  local dest = {c.x + L.token_off, 1.5, c.z + L.token_off}\n  local n = pile.getQuantity()\n  if n and n > 1 then\n    pile.takeObject({position = dest, rotation = {0, 180, 0}, smooth = true})\n  else\n    pile.setPositionSmooth(dest, false, true)\n  end\n  return true\nend\n\n-- Put a token of a kind on every revealed room of that kind that has none. Returns placed, missing.\nfunction tokensOnRooms(kind)\n  local placed, missing = 0, 0\n  local list = revealedRooms()[kind] or {}\n  local i = 0\n  for _, r in ipairs(list) do\n    if not hasToken(r, kind) then\n      -- one at a time: a token taken from a stack needs a moment before the stack can give the next\n      i = i + 1\n      Wait.time(function() if not placeToken(kind, r) then missing = missing + 1 end end, 0.35 * (i - 1))\n      placed = placed + 1\n    end\n  end\n  return placed\nend\n\nfunction updateStatus()\n  local left = countAt(L.chal)\n  local text = \"Round \" .. (state.round or 1) .. \"  ·  \" .. left .. \" Challenge Cards left\"\n  if left == 0 then text = \"Challenge Deck empty\" end\n  UI.setValue(\"nwStatus\", text)\nend\n\n-- ------------------------------------------------------------ the station grid\n-- A room tile dropped on the station lands on the grid, face up, turned a whole quarter (corridor to corridor).\nfunction onObjectDrop(color, o)\n  if o.type ~= \"Card\" then return end\n  if not o.getGMNotes():match(\"^room:\") then return end\n  local p = o.getPosition()\n  if math.abs(p.x) > L.station[1] or math.abs(p.z) > L.station[2] then return end\n  local g = L.grid\n  local r = o.getRotation()\n  local spin = (math.floor((r.y + 45) / 90) % 4) * 90\n  -- Explore reveals the room (rulebook §7): a tile laid on the station lies face up, whichever way it came off the deck.\n  -- Turn first, then move: setRotation after a smooth move cancels the move (measured on Kingbound).\n  o.setRotation({0, spin, 0})\n  o.setPosition({math.floor(p.x / g + 0.5) * g, p.y, math.floor(p.z / g + 0.5) * g})\n  -- A Resource Room gets its Resource Token as it is revealed (rulebook p. 8: Collect needs a Resource Tile with a\n  -- token). Hazard tokens wait for their Challenge Card: \"Tiles revealed later wait for a matching Challenge Card\".\n  if o.getGMNotes() == \"room:resource\" then\n    Wait.time(function()\n      state.given = state.given or {}\n      -- once per tile: picked up and laid again after its token was collected, it gets no second one\n      if not o.isDestroyed() and not o.is_face_down and not state.given[o.getGUID()] and not hasToken(o, \"resource\") then\n        if placeToken(\"resource\", o) then state.given[o.getGUID()] = true end\n      end\n    end, 0.5)\n  end\nend\n\n-- Q / E turn a room tile a quarter at a time instead of TTS's small steps.\nfunction onObjectRotate(o, spin, flip, color, old_spin, old_flip)\n  if spin == old_spin or o.type ~= \"Card\" then return end\n  if not o.getGMNotes():match(\"^room:\") then return end\n  local d = ((spin - old_spin + 540) % 360) - 180\n  if math.abs(d) >= 80 then return end\n  local target = (math.floor(old_spin / 90 + 0.5) * 90 + (d > 0 and 90 or -90)) % 360\n  Wait.frames(function()\n    if o and not o.isDestroyed() then\n      local r = o.getRotation()\n      o.setRotation({r.x, target, r.z})\n    end\n  end, 1)\nend\n\n-- A monster figure back to its place beside the board.\nfunction returnMonster(name)\n  for _, o in ipairs(getObjects()) do\n    if o.hasTag(\"monster\") and o.getGMNotes() == name then\n      local h = L.monster_home[name]\n      o.setRotation({0, 180, 0})\n      o.setPositionSmooth({h[1], 1.6, h[2]}, false, false)\n    end\n  end\nend\n\n-- ------------------------------------------------------------ SETUP GAME\n-- Setup steps 6-8: shuffle the room tiles with the Exit at the very bottom, shuffle the Challenge Deck.\nfunction setupGame(player)\n  if NW_BUSY then return end\n  local chal = pileAt(L.chal)\n  if chal and chal.type == \"Deck\" then chal.shuffle() end\n  state.drawn, state.round, state.given = 0, 1, {}\n  local rooms = pileAt(L.room_deck)\n  if not rooms or rooms.type ~= \"Deck\" then\n    broadcastToAll(\"Put all room tiles except the Safe Room back in the Exploration Deck first.\", {1, 0.6, 0.3})\n    updateStatus()\n    return\n  end\n  local exitGuid = nil\n  for _, e in ipairs(rooms.getObjects()) do\n    if e.gm_notes == \"room:exit\" then exitGuid = e.guid end\n  end\n  if not exitGuid then\n    rooms.shuffle()\n    broadcastToAll(\"The Exit Tile isn't in the Exploration Deck: room tiles shuffled.\", {1, 0.6, 0.3})\n    updateStatus()\n    return\n  end\n  setBusy()\n  local x, z = L.room_deck[1], L.room_deck[2]\n  rooms.takeObject({guid = exitGuid, position = {x + 4, 1.5, z}, rotation = {0, 180, 180}, smooth = false,\n    callback_function = function(exitCard)\n      rooms.shuffle()\n      -- The Exit goes under the deck: the Exit card takes the deck in, so the deck lies on top of it. At once:\n      -- a card left where the deck lies is soon taken into it by TTS itself, and then putObject on it fails\n      -- (\"Object reference not set\", 2026-12-15).\n      exitCard.setPosition({x, 1.0, z})\n      if not exitCard.isDestroyed() and not rooms.isDestroyed() then exitCard.putObject(rooms) end\n      Wait.time(function()\n        NW_BUSY = false\n        updateStatus()\n        local d = pileAt(L.room_deck)\n        local e = d and d.type == \"Deck\" and d.getObjects() or {}\n        if #e > 0 and e[#e].gm_notes == \"room:exit\" then\n          broadcastToAll(\"NULLWAKE: decks shuffled, the Exit Tile is the bottom room tile. Choose your characters and begin.\",\n                         {0.55, 0.85, 1})\n        else\n          broadcastToAll(\"Decks shuffled, but check the Exit Tile: it should be the bottom room tile.\", {1, 0.6, 0.3})\n        end\n      end, 1)\n    end})\nend\n\n-- ------------------------------------------------------------ DRAW CHALLENGE\n-- The end of a round (rulebook p. 5, step 3, and p. 12). Last round's card is discarded (and the monster that hunted\n-- leaves with it), then one matching Challenge Card is drawn and shown with what it does. A card with no match is\n-- shuffled back and another drawn, until one matches: that is drawing one of the matching cards at random, so\n-- that is what happens here. With no possible match, every card stays in the deck and the phase ends without\n-- effect (\"a returned card never counts as resolved\").\nfunction drawChallenge(player)\n  if NW_BUSY then return end\n  local pile = pileAt(L.chal)\n  if not pile then\n    broadcastToAll(\"The Challenge Deck is empty.\", {1, 0.4, 0.3})\n    return\n  end\n  setBusy()\n  state.round = (state.round or 1) + 1\n  for _, o in ipairs(getObjects()) do\n    if o.type == \"Card\" and o.getGMNotes():match(\"^chal:\") and near(o.getPosition(), L.chal_show, 1.4) then\n      o.setPositionSmooth({L.chal_discard[1], 1.6, L.chal_discard[2]}, false, true)\n      local monster = o.getGMNotes():match(\"^chal:monster:(%a+)\")\n      if monster then returnMonster(monster) end\n    end\n  end\n  local ended = state.round - 1\n  local entries = entriesOf(pile)\n  local revealed = revealedKinds()\n  local valid = {}\n  for _, e in ipairs(entries) do\n    if revealed[chalKind(e.gm_notes)] then table.insert(valid, e) end\n  end\n  if #valid == 0 then\n    broadcastToAll(\"Round \" .. ended .. \" ends: no Challenge Card can resolve yet (no matching room is revealed). \" ..\n                   \"Every card stays in the deck.\", {1, 0.8, 0.3})\n    NW_BUSY = false\n    updateStatus()\n    return\n  end\n  local pick = entries[1]\n  local reshuffle = false\n  if not revealed[chalKind(pick.gm_notes)] then\n    broadcastToAll(pick.name .. \": no matching room, so it goes back into the deck and another card is drawn.\", {1, 0.8, 0.3})\n    pick = valid[math.random(#valid)]\n    reshuffle = true\n  end\n  local show = {L.chal_show[1], 1.6, L.chal_show[2]}\n  local function shown()\n    state.drawn = state.drawn + 1\n    local left = countAt(L.chal)\n    local kind = chalKind(pick.gm_notes)\n    broadcastToAll(\"Round \" .. ended .. \" ends: \" .. pick.name .. \". \" .. L.text[kind], {1, 0.55, 0.35})\n    if kind ~= \"monster\" then\n      local n = tokensOnRooms(kind)\n      if n > 0 then\n        broadcastToAll(n .. \" \" .. L.token_name[kind] .. (n > 1 and \"s\" or \"\") .. \" placed.\" ..\n                       (kind == \"debris\" and \" Move each onto the opening it blocks.\" or \"\"), {0.8, 0.8, 0.8})\n      end\n    end\n    if left == 0 then\n      broadcastToAll(\"That was the last Challenge Card: if the crew hasn't won now, the mission is lost.\", {1, 0.3, 0.3})\n    end\n    NW_BUSY = false\n    updateStatus()\n  end\n  if pile.type == \"Card\" then\n    pile.setRotation({0, 180, 0})\n    pile.setPositionSmooth(show, false, false)\n    Wait.time(shown, 0.8)\n  else\n    pile.takeObject({guid = pick.guid, position = show, rotation = {0, 180, 0}, smooth = true})\n    Wait.time(function()\n      local rest = pileAt(L.chal)\n      if reshuffle and rest and rest.type == \"Deck\" then rest.shuffle() end\n      shown()\n    end, 0.8)\n  end\nend\n",
+ "LuaScriptState": "",
+ "XmlUI": "<!-- NULLWAKE v3: two buttons under TTS's top-left toolbar (Yavuz's place for table buttons since Kingbound). -->\n<Panel id=\"nwPanel\" rectAlignment=\"UpperLeft\" offsetXY=\"8 -410\" width=\"270\" height=\"136\" color=\"#10161CE8\" outline=\"#C8922E\" outlineSize=\"2 2\">\n  <VerticalLayout padding=\"10 10 8 8\" spacing=\"6\" childForceExpandHeight=\"false\">\n    <Text id=\"nwStatus\" fontSize=\"15\" fontStyle=\"Bold\" color=\"#E8ECEF\" alignment=\"MiddleCenter\" preferredHeight=\"30\">Round 1  ·  18 Challenge Cards left</Text>\n    <Button id=\"nwSetup\" onClick=\"setupGame\" fontSize=\"16\" fontStyle=\"Bold\" color=\"#2B3440\" textColor=\"#E8B04A\" preferredHeight=\"40\">SETUP GAME</Button>\n    <Button id=\"nwDraw\" onClick=\"drawChallenge\" fontSize=\"16\" fontStyle=\"Bold\" color=\"#B8332B\" textColor=\"#FFFFFF\" preferredHeight=\"40\">DRAW CHALLENGE</Button>\n  </VerticalLayout>\n</Panel>\n",
+ "SnapPoints": [],
+ "ObjectStates": [
+  {
+   "GUID": "c3001f",
+   "Name": "Deck",
+   "Transform": {
+    "posX": -21.2,
+    "posY": 1.2,
+    "posZ": 14.6,
+    "rotX": 0.0,
+    "rotY": 180.0,
+    "rotZ": 180.0,
+    "scaleX": 1.1765,
+    "scaleY": 1.0,
+    "scaleZ": 1.1765
+   },
+   "Nickname": "Exploration Deck",
+   "Description": "30 room tiles, face down. The Exit Tile is always the bottom card. Explore (1 AP): draw the top tile and place it next to your room, corridor to corridor.",
+   "GMNotes": "",
+   "Locked": false,
+   "Grid": false,
+   "Snap": true,
+   "Tooltip": true,
+   "Hands": false,
+   "LuaScript": "",
+   "LuaScriptState": "",
+   "XmlUI": "",
+   "DeckIDs": [
+    112,
+    103,
+    118,
+    129,
+    120,
+    101,
+    106,
+    117,
+    123,
+    127,
+    102,
+    110,
+    105,
+    121,
+    104,
+    126,
+    122,
+    119,
+    124,
+    108,
+    125,
+    100,
+    114,
+    107,
+    113,
+    109,
+    128,
+    116,
+    111,
+    115
+   ],
+   "CustomDeck": {
+    "1": {
+     "FaceURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/room-sheet.3158f92513.png",
+     "BackURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/room-back.1d979ac35a.png",
+     "NumWidth": 6,
+     "NumHeight": 5,
+     "BackIsHidden": true,
+     "UniqueBack": false,
+     "Type": 1
+    }
+   },
+   "ContainedObjects": [
+    {
+     "GUID": "c3000d",
+     "Name": "Card",
+     "Transform": {
+      "posX": 0,
+      "posY": 1.0,
+      "posZ": 0,
+      "rotX": 0.0,
+      "rotY": 180.0,
+      "rotZ": 180.0,
+      "scaleX": 1.1765,
+      "scaleY": 1.0,
+      "scaleZ": 1.1765
+     },
+     "Nickname": "Black Hole Room",
+     "Description": "Gravity anomaly: when a Black Hole card is revealed, players standing on or passing through it lose 2 HP.",
+     "GMNotes": "room:blackhole",
+     "Locked": false,
+     "Grid": false,
+     "Snap": true,
+     "Tooltip": true,
+     "Hands": false,
+     "LuaScript": "",
+     "LuaScriptState": "",
+     "XmlUI": "",
+     "CardID": 112,
+     "CustomDeck": {
+      "1": {
+       "FaceURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/room-sheet.3158f92513.png",
+       "BackURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/room-back.1d979ac35a.png",
+       "NumWidth": 6,
+       "NumHeight": 5,
+       "BackIsHidden": true,
+       "UniqueBack": false,
+       "Type": 1
+      }
+     },
+     "SidewaysCard": false,
+     "HideWhenFaceDown": true,
+     "Tags": [
+      "room"
+     ]
+    },
+    {
+     "GUID": "c30004",
+     "Name": "Card",
+     "Transform": {
+      "posX": 0,
+      "posY": 1.0,
+      "posZ": 0,
+      "rotX": 0.0,
+      "rotY": 180.0,
+      "rotZ": 180.0,
+      "scaleX": 1.1765,
+      "scaleY": 1.0,
+      "scaleZ": 1.1765
+     },
+     "Nickname": "Flood Room",
+     "Description": "Flooding: when a Flood card is revealed, players standing on or passing through it lose 1 HP.",
+     "GMNotes": "room:flood",
+     "Locked": false,
+     "Grid": false,
+     "Snap": true,
+     "Tooltip": true,
+     "Hands": false,
+     "LuaScript": "",
+     "LuaScriptState": "",
+     "XmlUI": "",
+     "CardID": 103,
+     "CustomDeck": {
+      "1": {
+       "FaceURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/room-sheet.3158f92513.png",
+       "BackURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/room-back.1d979ac35a.png",
+       "NumWidth": 6,
+       "NumHeight": 5,
+       "BackIsHidden": true,
+       "UniqueBack": false,
+       "Type": 1
+      }
+     },
+     "SidewaysCard": false,
+     "HideWhenFaceDown": true,
+     "Tags": [
+      "room"
+     ]
+    },
+    {
+     "GUID": "c30013",
+     "Name": "Card",
+     "Transform": {
+      "posX": 0,
+      "posY": 1.0,
+      "posZ": 0,
+      "rotX": 0.0,
+      "rotY": 180.0,
+      "rotZ": 180.0,
+      "scaleX": 1.1765,
+      "scaleY": 1.0,
+      "scaleZ": 1.1765
+     },
+     "Nickname": "Monster Room",
+     "Description": "A monster appears on the nearest free Monster Room when a Monster card is revealed.",
+     "GMNotes": "room:monster",
+     "Locked": false,
+     "Grid": false,
+     "Snap": true,
+     "Tooltip": true,
+     "Hands": false,
+     "LuaScript": "",
+     "LuaScriptState": "",
+     "XmlUI": "",
+     "CardID": 118,
+     "CustomDeck": {
+      "1": {
+       "FaceURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/room-sheet.3158f92513.png",
+       "BackURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/room-back.1d979ac35a.png",
+       "NumWidth": 6,
+       "NumHeight": 5,
+       "BackIsHidden": true,
+       "UniqueBack": false,
+       "Type": 1
+      }
+     },
+     "SidewaysCard": false,
+     "HideWhenFaceDown": true,
+     "Tags": [
+      "room"
+     ]
+    },
+    {
+     "GUID": "c3001e",
+     "Name": "Card",
+     "Transform": {
+      "posX": 0,
+      "posY": 1.0,
+      "posZ": 0,
+      "rotX": 0.0,
+      "rotY": 180.0,
+      "rotZ": 180.0,
+      "scaleX": 1.1765,
+      "scaleY": 1.0,
+      "scaleZ": 1.1765
+     },
+     "Nickname": "Empty Room",
+     "Description": "A room without hazards or resources.",
+     "GMNotes": "room:empty",
+     "Locked": false,
+     "Grid": false,
+     "Snap": true,
+     "Tooltip": true,
+     "Hands": false,
+     "LuaScript": "",
+     "LuaScriptState": "",
+     "XmlUI": "",
+     "CardID": 129,
+     "CustomDeck": {
+      "1": {
+       "FaceURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/room-sheet.3158f92513.png",
+       "BackURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/room-back.1d979ac35a.png",
+       "NumWidth": 6,
+       "NumHeight": 5,
+       "BackIsHidden": true,
+       "UniqueBack": false,
+       "Type": 1
+      }
+     },
+     "SidewaysCard": false,
+     "HideWhenFaceDown": true,
+     "Tags": [
+      "room"
+     ]
+    },
+    {
+     "GUID": "c30015",
+     "Name": "Card",
+     "Transform": {
+      "posX": 0,
+      "posY": 1.0,
+      "posZ": 0,
+      "rotX": 0.0,
+      "rotY": 180.0,
+      "rotZ": 180.0,
+      "scaleX": 1.1765,
+      "scaleY": 1.0,
+      "scaleZ": 1.1765
+     },
+     "Nickname": "Resource Room",
+     "Description": "Put a Resource Token on it. Collect (1 AP): move the token to the Quota Tracker. Once per tile.",
+     "GMNotes": "room:resource",
+     "Locked": false,
+     "Grid": false,
+     "Snap": true,
+     "Tooltip": true,
+     "Hands": false,
+     "LuaScript": "",
+     "LuaScriptState": "",
+     "XmlUI": "",
+     "CardID": 120,
+     "CustomDeck": {
+      "1": {
+       "FaceURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/room-sheet.3158f92513.png",
+       "BackURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/room-back.1d979ac35a.png",
+       "NumWidth": 6,
+       "NumHeight": 5,
+       "BackIsHidden": true,
+       "UniqueBack": false,
+       "Type": 1
+      }
+     },
+     "SidewaysCard": false,
+     "HideWhenFaceDown": true,
+     "Tags": [
+      "room"
+     ]
+    },
+    {
+     "GUID": "c30002",
+     "Name": "Card",
+     "Transform": {
+      "posX": 0,
+      "posY": 1.0,
+      "posZ": 0,
+      "rotX": 0.0,
+      "rotY": 180.0,
+      "rotZ": 180.0,
+      "scaleX": 1.1765,
+      "scaleY": 1.0,
+      "scaleZ": 1.1765
+     },
+     "Nickname": "Flood Room",
+     "Description": "Flooding: when a Flood card is revealed, players standing on or passing through it lose 1 HP.",
+     "GMNotes": "room:flood",
+     "Locked": false,
+     "Grid": false,
+     "Snap": true,
+     "Tooltip": true,
+     "Hands": false,
+     "LuaScript": "",
+     "LuaScriptState": "",
+     "XmlUI": "",
+     "CardID": 101,
+     "CustomDeck": {
+      "1": {
+       "FaceURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/room-sheet.3158f92513.png",
+       "BackURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/room-back.1d979ac35a.png",
+       "NumWidth": 6,
+       "NumHeight": 5,
+       "BackIsHidden": true,
+       "UniqueBack": false,
+       "Type": 1
+      }
+     },
+     "SidewaysCard": false,
+     "HideWhenFaceDown": true,
+     "Tags": [
+      "room"
+     ]
+    },
+    {
+     "GUID": "c30007",
+     "Name": "Card",
+     "Transform": {
+      "posX": 0,
+      "posY": 1.0,
+      "posZ": 0,
+      "rotX": 0.0,
+      "rotY": 180.0,
+      "rotZ": 180.0,
+      "scaleX": 1.1765,
+      "scaleY": 1.0,
+      "scaleZ": 1.1765
+     },
+     "Nickname": "Falling Debris Room",
+     "Description": "Falling debris: when a Falling Debris card is revealed, players standing on or passing through it lose 3 HP and its passages are blocked.",
+     "GMNotes": "room:debris",
+     "Locked": false,
+     "Grid": false,
+     "Snap": true,
+     "Tooltip": true,
+     "Hands": false,
+     "LuaScript": "",
+     "LuaScriptState": "",
+     "XmlUI": "",
+     "CardID": 106,
+     "CustomDeck": {
+      "1": {
+       "FaceURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/room-sheet.3158f92513.png",
+       "BackURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/room-back.1d979ac35a.png",
+       "NumWidth": 6,
+       "NumHeight": 5,
+       "BackIsHidden": true,
+       "UniqueBack": false,
+       "Type": 1
+      }
+     },
+     "SidewaysCard": false,
+     "HideWhenFaceDown": true,
+     "Tags": [
+      "room"
+     ]
+    },
+    {
+     "GUID": "c30012",
+     "Name": "Card",
+     "Transform": {
+      "posX": 0,
+      "posY": 1.0,
+      "posZ": 0,
+      "rotX": 0.0,
+      "rotY": 180.0,
+      "rotZ": 180.0,
+      "scaleX": 1.1765,
+      "scaleY": 1.0,
+      "scaleZ": 1.1765
+     },
+     "Nickname": "Monster Room",
+     "Description": "A monster appears on the nearest free Monster Room when a Monster card is revealed.",
+     "GMNotes": "room:monster",
+     "Locked": false,
+     "Grid": false,
+     "Snap": true,
+     "Tooltip": true,
+     "Hands": false,
+     "LuaScript": "",
+     "LuaScriptState": "",
+     "XmlUI": "",
+     "CardID": 117,
+     "CustomDeck": {
+      "1": {
+       "FaceURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/room-sheet.3158f92513.png",
+       "BackURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/room-back.1d979ac35a.png",
+       "NumWidth": 6,
+       "NumHeight": 5,
+       "BackIsHidden": true,
+       "UniqueBack": false,
+       "Type": 1
+      }
+     },
+     "SidewaysCard": false,
+     "HideWhenFaceDown": true,
+     "Tags": [
+      "room"
+     ]
+    },
+    {
+     "GUID": "c30018",
+     "Name": "Card",
+     "Transform": {
+      "posX": 0,
+      "posY": 1.0,
+      "posZ": 0,
+      "rotX": 0.0,
+      "rotY": 180.0,
+      "rotZ": 180.0,
+      "scaleX": 1.1765,
+      "scaleY": 1.0,
+      "scaleZ": 1.1765
+     },
+     "Nickname": "Resource Room",
+     "Description": "Put a Resource Token on it. Collect (1 AP): move the token to the Quota Tracker. Once per tile.",
+     "GMNotes": "room:resource",
+     "Locked": false,
+     "Grid": false,
+     "Snap": true,
+     "Tooltip": true,
+     "Hands": false,
+     "LuaScript": "",
+     "LuaScriptState": "",
+     "XmlUI": "",
+     "CardID": 123,
+     "CustomDeck": {
+      "1": {
+       "FaceURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/room-sheet.3158f92513.png",
+       "BackURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/room-back.1d979ac35a.png",
+       "NumWidth": 6,
+       "NumHeight": 5,
+       "BackIsHidden": true,
+       "UniqueBack": false,
+       "Type": 1
+      }
+     },
+     "SidewaysCard": false,
+     "HideWhenFaceDown": true,
+     "Tags": [
+      "room"
+     ]
+    },
+    {
+     "GUID": "c3001c",
+     "Name": "Card",
+     "Transform": {
+      "posX": 0,
+      "posY": 1.0,
+      "posZ": 0,
+      "rotX": 0.0,
+      "rotY": 180.0,
+      "rotZ": 180.0,
+      "scaleX": 1.1765,
+      "scaleY": 1.0,
+      "scaleZ": 1.1765
+     },
+     "Nickname": "Empty Room",
+     "Description": "A room without hazards or resources.",
+     "GMNotes": "room:empty",
+     "Locked": false,
+     "Grid": false,
+     "Snap": true,
+     "Tooltip": true,
+     "Hands": false,
+     "LuaScript": "",
+     "LuaScriptState": "",
+     "XmlUI": "",
+     "CardID": 127,
+     "CustomDeck": {
+      "1": {
+       "FaceURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/room-sheet.3158f92513.png",
+       "BackURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/room-back.1d979ac35a.png",
+       "NumWidth": 6,
+       "NumHeight": 5,
+       "BackIsHidden": true,
+       "UniqueBack": false,
+       "Type": 1
+      }
+     },
+     "SidewaysCard": false,
+     "HideWhenFaceDown": true,
+     "Tags": [
+      "room"
+     ]
+    },
+    {
+     "GUID": "c30003",
+     "Name": "Card",
+     "Transform": {
+      "posX": 0,
+      "posY": 1.0,
+      "posZ": 0,
+      "rotX": 0.0,
+      "rotY": 180.0,
+      "rotZ": 180.0,
+      "scaleX": 1.1765,
+      "scaleY": 1.0,
+      "scaleZ": 1.1765
+     },
+     "Nickname": "Flood Room",
+     "Description": "Flooding: when a Flood card is revealed, players standing on or passing through it lose 1 HP.",
+     "GMNotes": "room:flood",
+     "Locked": false,
+     "Grid": false,
+     "Snap": true,
+     "Tooltip": true,
+     "Hands": false,
+     "LuaScript": "",
+     "LuaScriptState": "",
+     "XmlUI": "",
+     "CardID": 102,
+     "CustomDeck": {
+      "1": {
+       "FaceURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/room-sheet.3158f92513.png",
+       "BackURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/room-back.1d979ac35a.png",
+       "NumWidth": 6,
+       "NumHeight": 5,
+       "BackIsHidden": true,
+       "UniqueBack": false,
+       "Type": 1
+      }
+     },
+     "SidewaysCard": false,
+     "HideWhenFaceDown": true,
+     "Tags": [
+      "room"
+     ]
+    },
+    {
+     "GUID": "c3000b",
+     "Name": "Card",
+     "Transform": {
+      "posX": 0,
+      "posY": 1.0,
+      "posZ": 0,
+      "rotX": 0.0,
+      "rotY": 180.0,
+      "rotZ": 180.0,
+      "scaleX": 1.1765,
+      "scaleY": 1.0,
+      "scaleZ": 1.1765
+     },
+     "Nickname": "Earthquake Room",
+     "Description": "Earthquake: when an Earthquake card is revealed, players standing on or passing through it roll the die: 1-3 lose 2 HP.",
+     "GMNotes": "room:earthquake",
+     "Locked": false,
+     "Grid": false,
+     "Snap": true,
+     "Tooltip": true,
+     "Hands": false,
+     "LuaScript": "",
+     "LuaScriptState": "",
+     "XmlUI": "",
+     "CardID": 110,
+     "CustomDeck": {
+      "1": {
+       "FaceURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/room-sheet.3158f92513.png",
+       "BackURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/room-back.1d979ac35a.png",
+       "NumWidth": 6,
+       "NumHeight": 5,
+       "BackIsHidden": true,
+       "UniqueBack": false,
+       "Type": 1
+      }
+     },
+     "SidewaysCard": false,
+     "HideWhenFaceDown": true,
+     "Tags": [
+      "room"
+     ]
+    },
+    {
+     "GUID": "c30006",
+     "Name": "Card",
+     "Transform": {
+      "posX": 0,
+      "posY": 1.0,
+      "posZ": 0,
+      "rotX": 0.0,
+      "rotY": 180.0,
+      "rotZ": 180.0,
+      "scaleX": 1.1765,
+      "scaleY": 1.0,
+      "scaleZ": 1.1765
+     },
+     "Nickname": "Falling Debris Room",
+     "Description": "Falling debris: when a Falling Debris card is revealed, players standing on or passing through it lose 3 HP and its passages are blocked.",
+     "GMNotes": "room:debris",
+     "Locked": false,
+     "Grid": false,
+     "Snap": true,
+     "Tooltip": true,
+     "Hands": false,
+     "LuaScript": "",
+     "LuaScriptState": "",
+     "XmlUI": "",
+     "CardID": 105,
+     "CustomDeck": {
+      "1": {
+       "FaceURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/room-sheet.3158f92513.png",
+       "BackURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/room-back.1d979ac35a.png",
+       "NumWidth": 6,
+       "NumHeight": 5,
+       "BackIsHidden": true,
+       "UniqueBack": false,
+       "Type": 1
+      }
+     },
+     "SidewaysCard": false,
+     "HideWhenFaceDown": true,
+     "Tags": [
+      "room"
+     ]
+    },
+    {
+     "GUID": "c30016",
+     "Name": "Card",
+     "Transform": {
+      "posX": 0,
+      "posY": 1.0,
+      "posZ": 0,
+      "rotX": 0.0,
+      "rotY": 180.0,
+      "rotZ": 180.0,
+      "scaleX": 1.1765,
+      "scaleY": 1.0,
+      "scaleZ": 1.1765
+     },
+     "Nickname": "Resource Room",
+     "Description": "Put a Resource Token on it. Collect (1 AP): move the token to the Quota Tracker. Once per tile.",
+     "GMNotes": "room:resource",
+     "Locked": false,
+     "Grid": false,
+     "Snap": true,
+     "Tooltip": true,
+     "Hands": false,
+     "LuaScript": "",
+     "LuaScriptState": "",
+     "XmlUI": "",
+     "CardID": 121,
+     "CustomDeck": {
+      "1": {
+       "FaceURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/room-sheet.3158f92513.png",
+       "BackURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/room-back.1d979ac35a.png",
+       "NumWidth": 6,
+       "NumHeight": 5,
+       "BackIsHidden": true,
+       "UniqueBack": false,
+       "Type": 1
+      }
+     },
+     "SidewaysCard": false,
+     "HideWhenFaceDown": true,
+     "Tags": [
+      "room"
+     ]
+    },
+    {
+     "GUID": "c30005",
+     "Name": "Card",
+     "Transform": {
+      "posX": 0,
+      "posY": 1.0,
+      "posZ": 0,
+      "rotX": 0.0,
+      "rotY": 180.0,
+      "rotZ": 180.0,
+      "scaleX": 1.1765,
+      "scaleY": 1.0,
+      "scaleZ": 1.1765
+     },
+     "Nickname": "Falling Debris Room",
+     "Description": "Falling debris: when a Falling Debris card is revealed, players standing on or passing through it lose 3 HP and its passages are blocked.",
+     "GMNotes": "room:debris",
+     "Locked": false,
+     "Grid": false,
+     "Snap": true,
+     "Tooltip": true,
+     "Hands": false,
+     "LuaScript": "",
+     "LuaScriptState": "",
+     "XmlUI": "",
+     "CardID": 104,
+     "CustomDeck": {
+      "1": {
+       "FaceURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/room-sheet.3158f92513.png",
+       "BackURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/room-back.1d979ac35a.png",
+       "NumWidth": 6,
+       "NumHeight": 5,
+       "BackIsHidden": true,
+       "UniqueBack": false,
+       "Type": 1
+      }
+     },
+     "SidewaysCard": false,
+     "HideWhenFaceDown": true,
+     "Tags": [
+      "room"
+     ]
+    },
+    {
+     "GUID": "c3001b",
+     "Name": "Card",
+     "Transform": {
+      "posX": 0,
+      "posY": 1.0,
+      "posZ": 0,
+      "rotX": 0.0,
+      "rotY": 180.0,
+      "rotZ": 180.0,
+      "scaleX": 1.1765,
+      "scaleY": 1.0,
+      "scaleZ": 1.1765
+     },
+     "Nickname": "Resource Room",
+     "Description": "Put a Resource Token on it. Collect (1 AP): move the token to the Quota Tracker. Once per tile.",
+     "GMNotes": "room:resource",
+     "Locked": false,
+     "Grid": false,
+     "Snap": true,
+     "Tooltip": true,
+     "Hands": false,
+     "LuaScript": "",
+     "LuaScriptState": "",
+     "XmlUI": "",
+     "CardID": 126,
+     "CustomDeck": {
+      "1": {
+       "FaceURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/room-sheet.3158f92513.png",
+       "BackURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/room-back.1d979ac35a.png",
+       "NumWidth": 6,
+       "NumHeight": 5,
+       "BackIsHidden": true,
+       "UniqueBack": false,
+       "Type": 1
+      }
+     },
+     "SidewaysCard": false,
+     "HideWhenFaceDown": true,
+     "Tags": [
+      "room"
+     ]
+    },
+    {
+     "GUID": "c30017",
+     "Name": "Card",
+     "Transform": {
+      "posX": 0,
+      "posY": 1.0,
+      "posZ": 0,
+      "rotX": 0.0,
+      "rotY": 180.0,
+      "rotZ": 180.0,
+      "scaleX": 1.1765,
+      "scaleY": 1.0,
+      "scaleZ": 1.1765
+     },
+     "Nickname": "Resource Room",
+     "Description": "Put a Resource Token on it. Collect (1 AP): move the token to the Quota Tracker. Once per tile.",
+     "GMNotes": "room:resource",
+     "Locked": false,
+     "Grid": false,
+     "Snap": true,
+     "Tooltip": true,
+     "Hands": false,
+     "LuaScript": "",
+     "LuaScriptState": "",
+     "XmlUI": "",
+     "CardID": 122,
+     "CustomDeck": {
+      "1": {
+       "FaceURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/room-sheet.3158f92513.png",
+       "BackURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/room-back.1d979ac35a.png",
+       "NumWidth": 6,
+       "NumHeight": 5,
+       "BackIsHidden": true,
+       "UniqueBack": false,
+       "Type": 1
+      }
+     },
+     "SidewaysCard": false,
+     "HideWhenFaceDown": true,
+     "Tags": [
+      "room"
+     ]
+    },
+    {
+     "GUID": "c30014",
+     "Name": "Card",
+     "Transform": {
+      "posX": 0,
+      "posY": 1.0,
+      "posZ": 0,
+      "rotX": 0.0,
+      "rotY": 180.0,
+      "rotZ": 180.0,
+      "scaleX": 1.1765,
+      "scaleY": 1.0,
+      "scaleZ": 1.1765
+     },
+     "Nickname": "Resource Room",
+     "Description": "Put a Resource Token on it. Collect (1 AP): move the token to the Quota Tracker. Once per tile.",
+     "GMNotes": "room:resource",
+     "Locked": false,
+     "Grid": false,
+     "Snap": true,
+     "Tooltip": true,
+     "Hands": false,
+     "LuaScript": "",
+     "LuaScriptState": "",
+     "XmlUI": "",
+     "CardID": 119,
+     "CustomDeck": {
+      "1": {
+       "FaceURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/room-sheet.3158f92513.png",
+       "BackURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/room-back.1d979ac35a.png",
+       "NumWidth": 6,
+       "NumHeight": 5,
+       "BackIsHidden": true,
+       "UniqueBack": false,
+       "Type": 1
+      }
+     },
+     "SidewaysCard": false,
+     "HideWhenFaceDown": true,
+     "Tags": [
+      "room"
+     ]
+    },
+    {
+     "GUID": "c30019",
+     "Name": "Card",
+     "Transform": {
+      "posX": 0,
+      "posY": 1.0,
+      "posZ": 0,
+      "rotX": 0.0,
+      "rotY": 180.0,
+      "rotZ": 180.0,
+      "scaleX": 1.1765,
+      "scaleY": 1.0,
+      "scaleZ": 1.1765
+     },
+     "Nickname": "Resource Room",
+     "Description": "Put a Resource Token on it. Collect (1 AP): move the token to the Quota Tracker. Once per tile.",
+     "GMNotes": "room:resource",
+     "Locked": false,
+     "Grid": false,
+     "Snap": true,
+     "Tooltip": true,
+     "Hands": false,
+     "LuaScript": "",
+     "LuaScriptState": "",
+     "XmlUI": "",
+     "CardID": 124,
+     "CustomDeck": {
+      "1": {
+       "FaceURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/room-sheet.3158f92513.png",
+       "BackURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/room-back.1d979ac35a.png",
+       "NumWidth": 6,
+       "NumHeight": 5,
+       "BackIsHidden": true,
+       "UniqueBack": false,
+       "Type": 1
+      }
+     },
+     "SidewaysCard": false,
+     "HideWhenFaceDown": true,
+     "Tags": [
+      "room"
+     ]
+    },
+    {
+     "GUID": "c30009",
+     "Name": "Card",
+     "Transform": {
+      "posX": 0,
+      "posY": 1.0,
+      "posZ": 0,
+      "rotX": 0.0,
+      "rotY": 180.0,
+      "rotZ": 180.0,
+      "scaleX": 1.1765,
+      "scaleY": 1.0,
+      "scaleZ": 1.1765
+     },
+     "Nickname": "Earthquake Room",
+     "Description": "Earthquake: when an Earthquake card is revealed, players standing on or passing through it roll the die: 1-3 lose 2 HP.",
+     "GMNotes": "room:earthquake",
+     "Locked": false,
+     "Grid": false,
+     "Snap": true,
+     "Tooltip": true,
+     "Hands": false,
+     "LuaScript": "",
+     "LuaScriptState": "",
+     "XmlUI": "",
+     "CardID": 108,
+     "CustomDeck": {
+      "1": {
+       "FaceURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/room-sheet.3158f92513.png",
+       "BackURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/room-back.1d979ac35a.png",
+       "NumWidth": 6,
+       "NumHeight": 5,
+       "BackIsHidden": true,
+       "UniqueBack": false,
+       "Type": 1
+      }
+     },
+     "SidewaysCard": false,
+     "HideWhenFaceDown": true,
+     "Tags": [
+      "room"
+     ]
+    },
+    {
+     "GUID": "c3001a",
+     "Name": "Card",
+     "Transform": {
+      "posX": 0,
+      "posY": 1.0,
+      "posZ": 0,
+      "rotX": 0.0,
+      "rotY": 180.0,
+      "rotZ": 180.0,
+      "scaleX": 1.1765,
+      "scaleY": 1.0,
+      "scaleZ": 1.1765
+     },
+     "Nickname": "Resource Room",
+     "Description": "Put a Resource Token on it. Collect (1 AP): move the token to the Quota Tracker. Once per tile.",
+     "GMNotes": "room:resource",
+     "Locked": false,
+     "Grid": false,
+     "Snap": true,
+     "Tooltip": true,
+     "Hands": false,
+     "LuaScript": "",
+     "LuaScriptState": "",
+     "XmlUI": "",
+     "CardID": 125,
+     "CustomDeck": {
+      "1": {
+       "FaceURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/room-sheet.3158f92513.png",
+       "BackURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/room-back.1d979ac35a.png",
+       "NumWidth": 6,
+       "NumHeight": 5,
+       "BackIsHidden": true,
+       "UniqueBack": false,
+       "Type": 1
+      }
+     },
+     "SidewaysCard": false,
+     "HideWhenFaceDown": true,
+     "Tags": [
+      "room"
+     ]
+    },
+    {
+     "GUID": "c30001",
+     "Name": "Card",
+     "Transform": {
+      "posX": 0,
+      "posY": 1.0,
+      "posZ": 0,
+      "rotX": 0.0,
+      "rotY": 180.0,
+      "rotZ": 180.0,
+      "scaleX": 1.1765,
+      "scaleY": 1.0,
+      "scaleZ": 1.1765
+     },
+     "Nickname": "Flood Room",
+     "Description": "Flooding: when a Flood card is revealed, players standing on or passing through it lose 1 HP.",
+     "GMNotes": "room:flood",
+     "Locked": false,
+     "Grid": false,
+     "Snap": true,
+     "Tooltip": true,
+     "Hands": false,
+     "LuaScript": "",
+     "LuaScriptState": "",
+     "XmlUI": "",
+     "CardID": 100,
+     "CustomDeck": {
+      "1": {
+       "FaceURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/room-sheet.3158f92513.png",
+       "BackURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/room-back.1d979ac35a.png",
+       "NumWidth": 6,
+       "NumHeight": 5,
+       "BackIsHidden": true,
+       "UniqueBack": false,
+       "Type": 1
+      }
+     },
+     "SidewaysCard": false,
+     "HideWhenFaceDown": true,
+     "Tags": [
+      "room"
+     ]
+    },
+    {
+     "GUID": "c3000f",
+     "Name": "Card",
+     "Transform": {
+      "posX": 0,
+      "posY": 1.0,
+      "posZ": 0,
+      "rotX": 0.0,
+      "rotY": 180.0,
+      "rotZ": 180.0,
+      "scaleX": 1.1765,
+      "scaleY": 1.0,
+      "scaleZ": 1.1765
+     },
+     "Nickname": "Black Hole Room",
+     "Description": "Gravity anomaly: when a Black Hole card is revealed, players standing on or passing through it lose 2 HP.",
+     "GMNotes": "room:blackhole",
+     "Locked": false,
+     "Grid": false,
+     "Snap": true,
+     "Tooltip": true,
+     "Hands": false,
+     "LuaScript": "",
+     "LuaScriptState": "",
+     "XmlUI": "",
+     "CardID": 114,
+     "CustomDeck": {
+      "1": {
+       "FaceURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/room-sheet.3158f92513.png",
+       "BackURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/room-back.1d979ac35a.png",
+       "NumWidth": 6,
+       "NumHeight": 5,
+       "BackIsHidden": true,
+       "UniqueBack": false,
+       "Type": 1
+      }
+     },
+     "SidewaysCard": false,
+     "HideWhenFaceDown": true,
+     "Tags": [
+      "room"
+     ]
+    },
+    {
+     "GUID": "c30008",
+     "Name": "Card",
+     "Transform": {
+      "posX": 0,
+      "posY": 1.0,
+      "posZ": 0,
+      "rotX": 0.0,
+      "rotY": 180.0,
+      "rotZ": 180.0,
+      "scaleX": 1.1765,
+      "scaleY": 1.0,
+      "scaleZ": 1.1765
+     },
+     "Nickname": "Falling Debris Room",
+     "Description": "Falling debris: when a Falling Debris card is revealed, players standing on or passing through it lose 3 HP and its passages are blocked.",
+     "GMNotes": "room:debris",
+     "Locked": false,
+     "Grid": false,
+     "Snap": true,
+     "Tooltip": true,
+     "Hands": false,
+     "LuaScript": "",
+     "LuaScriptState": "",
+     "XmlUI": "",
+     "CardID": 107,
+     "CustomDeck": {
+      "1": {
+       "FaceURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/room-sheet.3158f92513.png",
+       "BackURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/room-back.1d979ac35a.png",
+       "NumWidth": 6,
+       "NumHeight": 5,
+       "BackIsHidden": true,
+       "UniqueBack": false,
+       "Type": 1
+      }
+     },
+     "SidewaysCard": false,
+     "HideWhenFaceDown": true,
+     "Tags": [
+      "room"
+     ]
+    },
+    {
+     "GUID": "c3000e",
+     "Name": "Card",
+     "Transform": {
+      "posX": 0,
+      "posY": 1.0,
+      "posZ": 0,
+      "rotX": 0.0,
+      "rotY": 180.0,
+      "rotZ": 180.0,
+      "scaleX": 1.1765,
+      "scaleY": 1.0,
+      "scaleZ": 1.1765
+     },
+     "Nickname": "Black Hole Room",
+     "Description": "Gravity anomaly: when a Black Hole card is revealed, players standing on or passing through it lose 2 HP.",
+     "GMNotes": "room:blackhole",
+     "Locked": false,
+     "Grid": false,
+     "Snap": true,
+     "Tooltip": true,
+     "Hands": false,
+     "LuaScript": "",
+     "LuaScriptState": "",
+     "XmlUI": "",
+     "CardID": 113,
+     "CustomDeck": {
+      "1": {
+       "FaceURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/room-sheet.3158f92513.png",
+       "BackURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/room-back.1d979ac35a.png",
+       "NumWidth": 6,
+       "NumHeight": 5,
+       "BackIsHidden": true,
+       "UniqueBack": false,
+       "Type": 1
+      }
+     },
+     "SidewaysCard": false,
+     "HideWhenFaceDown": true,
+     "Tags": [
+      "room"
+     ]
+    },
+    {
+     "GUID": "c3000a",
+     "Name": "Card",
+     "Transform": {
+      "posX": 0,
+      "posY": 1.0,
+      "posZ": 0,
+      "rotX": 0.0,
+      "rotY": 180.0,
+      "rotZ": 180.0,
+      "scaleX": 1.1765,
+      "scaleY": 1.0,
+      "scaleZ": 1.1765
+     },
+     "Nickname": "Earthquake Room",
+     "Description": "Earthquake: when an Earthquake card is revealed, players standing on or passing through it roll the die: 1-3 lose 2 HP.",
+     "GMNotes": "room:earthquake",
+     "Locked": false,
+     "Grid": false,
+     "Snap": true,
+     "Tooltip": true,
+     "Hands": false,
+     "LuaScript": "",
+     "LuaScriptState": "",
+     "XmlUI": "",
+     "CardID": 109,
+     "CustomDeck": {
+      "1": {
+       "FaceURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/room-sheet.3158f92513.png",
+       "BackURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/room-back.1d979ac35a.png",
+       "NumWidth": 6,
+       "NumHeight": 5,
+       "BackIsHidden": true,
+       "UniqueBack": false,
+       "Type": 1
+      }
+     },
+     "SidewaysCard": false,
+     "HideWhenFaceDown": true,
+     "Tags": [
+      "room"
+     ]
+    },
+    {
+     "GUID": "c3001d",
+     "Name": "Card",
+     "Transform": {
+      "posX": 0,
+      "posY": 1.0,
+      "posZ": 0,
+      "rotX": 0.0,
+      "rotY": 180.0,
+      "rotZ": 180.0,
+      "scaleX": 1.1765,
+      "scaleY": 1.0,
+      "scaleZ": 1.1765
+     },
+     "Nickname": "Empty Room",
+     "Description": "A room without hazards or resources.",
+     "GMNotes": "room:empty",
+     "Locked": false,
+     "Grid": false,
+     "Snap": true,
+     "Tooltip": true,
+     "Hands": false,
+     "LuaScript": "",
+     "LuaScriptState": "",
+     "XmlUI": "",
+     "CardID": 128,
+     "CustomDeck": {
+      "1": {
+       "FaceURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/room-sheet.3158f92513.png",
+       "BackURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/room-back.1d979ac35a.png",
+       "NumWidth": 6,
+       "NumHeight": 5,
+       "BackIsHidden": true,
+       "UniqueBack": false,
+       "Type": 1
+      }
+     },
+     "SidewaysCard": false,
+     "HideWhenFaceDown": true,
+     "Tags": [
+      "room"
+     ]
+    },
+    {
+     "GUID": "c30011",
+     "Name": "Card",
+     "Transform": {
+      "posX": 0,
+      "posY": 1.0,
+      "posZ": 0,
+      "rotX": 0.0,
+      "rotY": 180.0,
+      "rotZ": 180.0,
+      "scaleX": 1.1765,
+      "scaleY": 1.0,
+      "scaleZ": 1.1765
+     },
+     "Nickname": "Monster Room",
+     "Description": "A monster appears on the nearest free Monster Room when a Monster card is revealed.",
+     "GMNotes": "room:monster",
+     "Locked": false,
+     "Grid": false,
+     "Snap": true,
+     "Tooltip": true,
+     "Hands": false,
+     "LuaScript": "",
+     "LuaScriptState": "",
+     "XmlUI": "",
+     "CardID": 116,
+     "CustomDeck": {
+      "1": {
+       "FaceURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/room-sheet.3158f92513.png",
+       "BackURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/room-back.1d979ac35a.png",
+       "NumWidth": 6,
+       "NumHeight": 5,
+       "BackIsHidden": true,
+       "UniqueBack": false,
+       "Type": 1
+      }
+     },
+     "SidewaysCard": false,
+     "HideWhenFaceDown": true,
+     "Tags": [
+      "room"
+     ]
+    },
+    {
+     "GUID": "c3000c",
+     "Name": "Card",
+     "Transform": {
+      "posX": 0,
+      "posY": 1.0,
+      "posZ": 0,
+      "rotX": 0.0,
+      "rotY": 180.0,
+      "rotZ": 180.0,
+      "scaleX": 1.1765,
+      "scaleY": 1.0,
+      "scaleZ": 1.1765
+     },
+     "Nickname": "Black Hole Room",
+     "Description": "Gravity anomaly: when a Black Hole card is revealed, players standing on or passing through it lose 2 HP.",
+     "GMNotes": "room:blackhole",
+     "Locked": false,
+     "Grid": false,
+     "Snap": true,
+     "Tooltip": true,
+     "Hands": false,
+     "LuaScript": "",
+     "LuaScriptState": "",
+     "XmlUI": "",
+     "CardID": 111,
+     "CustomDeck": {
+      "1": {
+       "FaceURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/room-sheet.3158f92513.png",
+       "BackURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/room-back.1d979ac35a.png",
+       "NumWidth": 6,
+       "NumHeight": 5,
+       "BackIsHidden": true,
+       "UniqueBack": false,
+       "Type": 1
+      }
+     },
+     "SidewaysCard": false,
+     "HideWhenFaceDown": true,
+     "Tags": [
+      "room"
+     ]
+    },
+    {
+     "GUID": "c30010",
+     "Name": "Card",
+     "Transform": {
+      "posX": 0,
+      "posY": 1.0,
+      "posZ": 0,
+      "rotX": 0.0,
+      "rotY": 180.0,
+      "rotZ": 180.0,
+      "scaleX": 1.1765,
+      "scaleY": 1.0,
+      "scaleZ": 1.1765
+     },
+     "Nickname": "Exit Tile",
+     "Description": "The evacuation point. Find it, complete the quota and bring every surviving player here.",
+     "GMNotes": "room:exit",
+     "Locked": false,
+     "Grid": false,
+     "Snap": true,
+     "Tooltip": true,
+     "Hands": false,
+     "LuaScript": "",
+     "LuaScriptState": "",
+     "XmlUI": "",
+     "CardID": 115,
+     "CustomDeck": {
+      "1": {
+       "FaceURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/room-sheet.3158f92513.png",
+       "BackURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/room-back.1d979ac35a.png",
+       "NumWidth": 6,
+       "NumHeight": 5,
+       "BackIsHidden": true,
+       "UniqueBack": false,
+       "Type": 1
+      }
+     },
+     "SidewaysCard": false,
+     "HideWhenFaceDown": true,
+     "Tags": [
+      "room"
+     ]
+    }
+   ],
+   "SidewaysCard": false,
+   "HideWhenFaceDown": true,
+   "Tags": [
+    "roomdeck"
+   ]
+  },
+  {
+   "GUID": "c30020",
+   "Name": "Card",
+   "Transform": {
+    "posX": 0.0,
+    "posY": 1.0,
+    "posZ": 0.0,
+    "rotX": 0.0,
+    "rotY": 180.0,
+    "rotZ": 0.0,
+    "scaleX": 1.1765,
+    "scaleY": 1.0,
+    "scaleZ": 1.1765
+   },
+   "Nickname": "Safe Room (Start Tile)",
+   "Description": "The starting room. All players begin the game here. It has four corridors.",
+   "GMNotes": "room:start",
+   "Locked": true,
+   "Grid": false,
+   "Snap": true,
+   "Tooltip": true,
+   "Hands": false,
+   "LuaScript": "",
+   "LuaScriptState": "",
+   "XmlUI": "",
+   "CardID": 200,
+   "CustomDeck": {
+    "2": {
+     "FaceURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/start-sheet.e1f5c37d4b.png",
+     "BackURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/room-back.1d979ac35a.png",
+     "NumWidth": 2,
+     "NumHeight": 1,
+     "BackIsHidden": true,
+     "UniqueBack": false,
+     "Type": 1
+    }
+   },
+   "SidewaysCard": false,
+   "HideWhenFaceDown": true,
+   "Tags": [
+    "room"
+   ]
+  },
+  {
+   "GUID": "c30033",
+   "Name": "Deck",
+   "Transform": {
+    "posX": 11.2,
+    "posY": 1.2,
+    "posZ": 14.6,
+    "rotX": 0.0,
+    "rotY": 180.0,
+    "rotZ": 180.0,
+    "scaleX": 1.3,
+    "scaleY": 1.0,
+    "scaleZ": 1.3
+   },
+   "Nickname": "Challenge Deck",
+   "Description": "18 cards: the team's timer. At the end of every round, reveal the top card (DRAW CHALLENGE). When the last card is resolved and the team hasn't evacuated, the mission is lost.",
+   "GMNotes": "",
+   "Locked": false,
+   "Grid": false,
+   "Snap": true,
+   "Tooltip": true,
+   "Hands": false,
+   "LuaScript": "",
+   "LuaScriptState": "",
+   "XmlUI": "",
+   "DeckIDs": [
+    302,
+    306,
+    302,
+    300,
+    302,
+    300,
+    301,
+    303,
+    303,
+    303,
+    300,
+    301,
+    300,
+    301,
+    301,
+    305,
+    304,
+    302
+   ],
+   "CustomDeck": {
+    "3": {
+     "FaceURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/challenge-sheet.9a06fb6021.png",
+     "BackURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/challenge-back.55291b6518.png",
+     "NumWidth": 4,
+     "NumHeight": 2,
+     "BackIsHidden": true,
+     "UniqueBack": false,
+     "Type": 0
+    }
+   },
+   "ContainedObjects": [
+    {
+     "GUID": "c30029",
+     "Name": "Card",
+     "Transform": {
+      "posX": 0,
+      "posY": 1.0,
+      "posZ": 0,
+      "rotX": 0.0,
+      "rotY": 180.0,
+      "rotZ": 180.0,
+      "scaleX": 1.3,
+      "scaleY": 1.0,
+      "scaleZ": 1.3
+     },
+     "Nickname": "Black Hole",
+     "Description": "Place a Black Hole Token on every revealed Black Hole Room. Anyone standing on or passing through one loses 2 HP.",
+     "GMNotes": "chal:blackhole:Black Hole",
+     "Locked": false,
+     "Grid": false,
+     "Snap": true,
+     "Tooltip": true,
+     "Hands": false,
+     "LuaScript": "",
+     "LuaScriptState": "",
+     "XmlUI": "",
+     "CardID": 302,
+     "CustomDeck": {
+      "3": {
+       "FaceURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/challenge-sheet.9a06fb6021.png",
+       "BackURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/challenge-back.55291b6518.png",
+       "NumWidth": 4,
+       "NumHeight": 2,
+       "BackIsHidden": true,
+       "UniqueBack": false,
+       "Type": 0
+      }
+     },
+     "SidewaysCard": false,
+     "HideWhenFaceDown": true,
+     "Tags": [
+      "challenge"
+     ]
+    },
+    {
+     "GUID": "c30032",
+     "Name": "Card",
+     "Transform": {
+      "posX": 0,
+      "posY": 1.0,
+      "posZ": 0,
+      "rotX": 0.0,
+      "rotY": 180.0,
+      "rotZ": 180.0,
+      "scaleX": 1.3,
+      "scaleY": 1.0,
+      "scaleZ": 1.3
+     },
+     "Nickname": "Monster: Carrier",
+     "Description": "Place this monster's figure on the nearest free revealed Monster Room. During the next round it moves 1 room toward the nearest player after each player's turn; a player it reaches loses all HP. At the end of that round, discard the card and remove the monster.",
+     "GMNotes": "chal:monster:Carrier",
+     "Locked": false,
+     "Grid": false,
+     "Snap": true,
+     "Tooltip": true,
+     "Hands": false,
+     "LuaScript": "",
+     "LuaScriptState": "",
+     "XmlUI": "",
+     "CardID": 306,
+     "CustomDeck": {
+      "3": {
+       "FaceURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/challenge-sheet.9a06fb6021.png",
+       "BackURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/challenge-back.55291b6518.png",
+       "NumWidth": 4,
+       "NumHeight": 2,
+       "BackIsHidden": true,
+       "UniqueBack": false,
+       "Type": 0
+      }
+     },
+     "SidewaysCard": false,
+     "HideWhenFaceDown": true,
+     "Tags": [
+      "challenge"
+     ]
+    },
+    {
+     "GUID": "c3002a",
+     "Name": "Card",
+     "Transform": {
+      "posX": 0,
+      "posY": 1.0,
+      "posZ": 0,
+      "rotX": 0.0,
+      "rotY": 180.0,
+      "rotZ": 180.0,
+      "scaleX": 1.3,
+      "scaleY": 1.0,
+      "scaleZ": 1.3
+     },
+     "Nickname": "Black Hole",
+     "Description": "Place a Black Hole Token on every revealed Black Hole Room. Anyone standing on or passing through one loses 2 HP.",
+     "GMNotes": "chal:blackhole:Black Hole",
+     "Locked": false,
+     "Grid": false,
+     "Snap": true,
+     "Tooltip": true,
+     "Hands": false,
+     "LuaScript": "",
+     "LuaScriptState": "",
+     "XmlUI": "",
+     "CardID": 302,
+     "CustomDeck": {
+      "3": {
+       "FaceURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/challenge-sheet.9a06fb6021.png",
+       "BackURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/challenge-back.55291b6518.png",
+       "NumWidth": 4,
+       "NumHeight": 2,
+       "BackIsHidden": true,
+       "UniqueBack": false,
+       "Type": 0
+      }
+     },
+     "SidewaysCard": false,
+     "HideWhenFaceDown": true,
+     "Tags": [
+      "challenge"
+     ]
+    },
+    {
+     "GUID": "c30023",
+     "Name": "Card",
+     "Transform": {
+      "posX": 0,
+      "posY": 1.0,
+      "posZ": 0,
+      "rotX": 0.0,
+      "rotY": 180.0,
+      "rotZ": 180.0,
+      "scaleX": 1.3,
+      "scaleY": 1.0,
+      "scaleZ": 1.3
+     },
+     "Nickname": "Falling Debris",
+     "Description": "Place a Debris Token on every revealed Falling Debris Room. Anyone standing on or passing through one loses 3 HP. Its passages are blocked until the Miner clears them (2 AP).",
+     "GMNotes": "chal:debris:Falling Debris",
+     "Locked": false,
+     "Grid": false,
+     "Snap": true,
+     "Tooltip": true,
+     "Hands": false,
+     "LuaScript": "",
+     "LuaScriptState": "",
+     "XmlUI": "",
+     "CardID": 300,
+     "CustomDeck": {
+      "3": {
+       "FaceURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/challenge-sheet.9a06fb6021.png",
+       "BackURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/challenge-back.55291b6518.png",
+       "NumWidth": 4,
+       "NumHeight": 2,
+       "BackIsHidden": true,
+       "UniqueBack": false,
+       "Type": 0
+      }
+     },
+     "SidewaysCard": false,
+     "HideWhenFaceDown": true,
+     "Tags": [
+      "challenge"
+     ]
+    },
+    {
+     "GUID": "c3002b",
+     "Name": "Card",
+     "Transform": {
+      "posX": 0,
+      "posY": 1.0,
+      "posZ": 0,
+      "rotX": 0.0,
+      "rotY": 180.0,
+      "rotZ": 180.0,
+      "scaleX": 1.3,
+      "scaleY": 1.0,
+      "scaleZ": 1.3
+     },
+     "Nickname": "Black Hole",
+     "Description": "Place a Black Hole Token on every revealed Black Hole Room. Anyone standing on or passing through one loses 2 HP.",
+     "GMNotes": "chal:blackhole:Black Hole",
+     "Locked": false,
+     "Grid": false,
+     "Snap": true,
+     "Tooltip": true,
+     "Hands": false,
+     "LuaScript": "",
+     "LuaScriptState": "",
+     "XmlUI": "",
+     "CardID": 302,
+     "CustomDeck": {
+      "3": {
+       "FaceURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/challenge-sheet.9a06fb6021.png",
+       "BackURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/challenge-back.55291b6518.png",
+       "NumWidth": 4,
+       "NumHeight": 2,
+       "BackIsHidden": true,
+       "UniqueBack": false,
+       "Type": 0
+      }
+     },
+     "SidewaysCard": false,
+     "HideWhenFaceDown": true,
+     "Tags": [
+      "challenge"
+     ]
+    },
+    {
+     "GUID": "c30022",
+     "Name": "Card",
+     "Transform": {
+      "posX": 0,
+      "posY": 1.0,
+      "posZ": 0,
+      "rotX": 0.0,
+      "rotY": 180.0,
+      "rotZ": 180.0,
+      "scaleX": 1.3,
+      "scaleY": 1.0,
+      "scaleZ": 1.3
+     },
+     "Nickname": "Falling Debris",
+     "Description": "Place a Debris Token on every revealed Falling Debris Room. Anyone standing on or passing through one loses 3 HP. Its passages are blocked until the Miner clears them (2 AP).",
+     "GMNotes": "chal:debris:Falling Debris",
+     "Locked": false,
+     "Grid": false,
+     "Snap": true,
+     "Tooltip": true,
+     "Hands": false,
+     "LuaScript": "",
+     "LuaScriptState": "",
+     "XmlUI": "",
+     "CardID": 300,
+     "CustomDeck": {
+      "3": {
+       "FaceURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/challenge-sheet.9a06fb6021.png",
+       "BackURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/challenge-back.55291b6518.png",
+       "NumWidth": 4,
+       "NumHeight": 2,
+       "BackIsHidden": true,
+       "UniqueBack": false,
+       "Type": 0
+      }
+     },
+     "SidewaysCard": false,
+     "HideWhenFaceDown": true,
+     "Tags": [
+      "challenge"
+     ]
+    },
+    {
+     "GUID": "c30026",
+     "Name": "Card",
+     "Transform": {
+      "posX": 0,
+      "posY": 1.0,
+      "posZ": 0,
+      "rotX": 0.0,
+      "rotY": 180.0,
+      "rotZ": 180.0,
+      "scaleX": 1.3,
+      "scaleY": 1.0,
+      "scaleZ": 1.3
+     },
+     "Nickname": "Flood",
+     "Description": "Place a Flood Token on every revealed Flood Room. Anyone standing on or passing through one loses 1 HP. The Soldier can swim across (2 AP).",
+     "GMNotes": "chal:flood:Flood",
+     "Locked": false,
+     "Grid": false,
+     "Snap": true,
+     "Tooltip": true,
+     "Hands": false,
+     "LuaScript": "",
+     "LuaScriptState": "",
+     "XmlUI": "",
+     "CardID": 301,
+     "CustomDeck": {
+      "3": {
+       "FaceURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/challenge-sheet.9a06fb6021.png",
+       "BackURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/challenge-back.55291b6518.png",
+       "NumWidth": 4,
+       "NumHeight": 2,
+       "BackIsHidden": true,
+       "UniqueBack": false,
+       "Type": 0
+      }
+     },
+     "SidewaysCard": false,
+     "HideWhenFaceDown": true,
+     "Tags": [
+      "challenge"
+     ]
+    },
+    {
+     "GUID": "c3002d",
+     "Name": "Card",
+     "Transform": {
+      "posX": 0,
+      "posY": 1.0,
+      "posZ": 0,
+      "rotX": 0.0,
+      "rotY": 180.0,
+      "rotZ": 180.0,
+      "scaleX": 1.3,
+      "scaleY": 1.0,
+      "scaleZ": 1.3
+     },
+     "Nickname": "Earthquake",
+     "Description": "Place an Earthquake Token on every revealed Earthquake Room. Anyone standing on or passing through one rolls the die: 1-3 lose 2 HP, 4-6 no damage.",
+     "GMNotes": "chal:earthquake:Earthquake",
+     "Locked": false,
+     "Grid": false,
+     "Snap": true,
+     "Tooltip": true,
+     "Hands": false,
+     "LuaScript": "",
+     "LuaScriptState": "",
+     "XmlUI": "",
+     "CardID": 303,
+     "CustomDeck": {
+      "3": {
+       "FaceURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/challenge-sheet.9a06fb6021.png",
+       "BackURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/challenge-back.55291b6518.png",
+       "NumWidth": 4,
+       "NumHeight": 2,
+       "BackIsHidden": true,
+       "UniqueBack": false,
+       "Type": 0
+      }
+     },
+     "SidewaysCard": false,
+     "HideWhenFaceDown": true,
+     "Tags": [
+      "challenge"
+     ]
+    },
+    {
+     "GUID": "c3002f",
+     "Name": "Card",
+     "Transform": {
+      "posX": 0,
+      "posY": 1.0,
+      "posZ": 0,
+      "rotX": 0.0,
+      "rotY": 180.0,
+      "rotZ": 180.0,
+      "scaleX": 1.3,
+      "scaleY": 1.0,
+      "scaleZ": 1.3
+     },
+     "Nickname": "Earthquake",
+     "Description": "Place an Earthquake Token on every revealed Earthquake Room. Anyone standing on or passing through one rolls the die: 1-3 lose 2 HP, 4-6 no damage.",
+     "GMNotes": "chal:earthquake:Earthquake",
+     "Locked": false,
+     "Grid": false,
+     "Snap": true,
+     "Tooltip": true,
+     "Hands": false,
+     "LuaScript": "",
+     "LuaScriptState": "",
+     "XmlUI": "",
+     "CardID": 303,
+     "CustomDeck": {
+      "3": {
+       "FaceURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/challenge-sheet.9a06fb6021.png",
+       "BackURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/challenge-back.55291b6518.png",
+       "NumWidth": 4,
+       "NumHeight": 2,
+       "BackIsHidden": true,
+       "UniqueBack": false,
+       "Type": 0
+      }
+     },
+     "SidewaysCard": false,
+     "HideWhenFaceDown": true,
+     "Tags": [
+      "challenge"
+     ]
+    },
+    {
+     "GUID": "c3002e",
+     "Name": "Card",
+     "Transform": {
+      "posX": 0,
+      "posY": 1.0,
+      "posZ": 0,
+      "rotX": 0.0,
+      "rotY": 180.0,
+      "rotZ": 180.0,
+      "scaleX": 1.3,
+      "scaleY": 1.0,
+      "scaleZ": 1.3
+     },
+     "Nickname": "Earthquake",
+     "Description": "Place an Earthquake Token on every revealed Earthquake Room. Anyone standing on or passing through one rolls the die: 1-3 lose 2 HP, 4-6 no damage.",
+     "GMNotes": "chal:earthquake:Earthquake",
+     "Locked": false,
+     "Grid": false,
+     "Snap": true,
+     "Tooltip": true,
+     "Hands": false,
+     "LuaScript": "",
+     "LuaScriptState": "",
+     "XmlUI": "",
+     "CardID": 303,
+     "CustomDeck": {
+      "3": {
+       "FaceURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/challenge-sheet.9a06fb6021.png",
+       "BackURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/challenge-back.55291b6518.png",
+       "NumWidth": 4,
+       "NumHeight": 2,
+       "BackIsHidden": true,
+       "UniqueBack": false,
+       "Type": 0
+      }
+     },
+     "SidewaysCard": false,
+     "HideWhenFaceDown": true,
+     "Tags": [
+      "challenge"
+     ]
+    },
+    {
+     "GUID": "c30021",
+     "Name": "Card",
+     "Transform": {
+      "posX": 0,
+      "posY": 1.0,
+      "posZ": 0,
+      "rotX": 0.0,
+      "rotY": 180.0,
+      "rotZ": 180.0,
+      "scaleX": 1.3,
+      "scaleY": 1.0,
+      "scaleZ": 1.3
+     },
+     "Nickname": "Falling Debris",
+     "Description": "Place a Debris Token on every revealed Falling Debris Room. Anyone standing on or passing through one loses 3 HP. Its passages are blocked until the Miner clears them (2 AP).",
+     "GMNotes": "chal:debris:Falling Debris",
+     "Locked": false,
+     "Grid": false,
+     "Snap": true,
+     "Tooltip": true,
+     "Hands": false,
+     "LuaScript": "",
+     "LuaScriptState": "",
+     "XmlUI": "",
+     "CardID": 300,
+     "CustomDeck": {
+      "3": {
+       "FaceURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/challenge-sheet.9a06fb6021.png",
+       "BackURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/challenge-back.55291b6518.png",
+       "NumWidth": 4,
+       "NumHeight": 2,
+       "BackIsHidden": true,
+       "UniqueBack": false,
+       "Type": 0
+      }
+     },
+     "SidewaysCard": false,
+     "HideWhenFaceDown": true,
+     "Tags": [
+      "challenge"
+     ]
+    },
+    {
+     "GUID": "c30028",
+     "Name": "Card",
+     "Transform": {
+      "posX": 0,
+      "posY": 1.0,
+      "posZ": 0,
+      "rotX": 0.0,
+      "rotY": 180.0,
+      "rotZ": 180.0,
+      "scaleX": 1.3,
+      "scaleY": 1.0,
+      "scaleZ": 1.3
+     },
+     "Nickname": "Flood",
+     "Description": "Place a Flood Token on every revealed Flood Room. Anyone standing on or passing through one loses 1 HP. The Soldier can swim across (2 AP).",
+     "GMNotes": "chal:flood:Flood",
+     "Locked": false,
+     "Grid": false,
+     "Snap": true,
+     "Tooltip": true,
+     "Hands": false,
+     "LuaScript": "",
+     "LuaScriptState": "",
+     "XmlUI": "",
+     "CardID": 301,
+     "CustomDeck": {
+      "3": {
+       "FaceURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/challenge-sheet.9a06fb6021.png",
+       "BackURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/challenge-back.55291b6518.png",
+       "NumWidth": 4,
+       "NumHeight": 2,
+       "BackIsHidden": true,
+       "UniqueBack": false,
+       "Type": 0
+      }
+     },
+     "SidewaysCard": false,
+     "HideWhenFaceDown": true,
+     "Tags": [
+      "challenge"
+     ]
+    },
+    {
+     "GUID": "c30024",
+     "Name": "Card",
+     "Transform": {
+      "posX": 0,
+      "posY": 1.0,
+      "posZ": 0,
+      "rotX": 0.0,
+      "rotY": 180.0,
+      "rotZ": 180.0,
+      "scaleX": 1.3,
+      "scaleY": 1.0,
+      "scaleZ": 1.3
+     },
+     "Nickname": "Falling Debris",
+     "Description": "Place a Debris Token on every revealed Falling Debris Room. Anyone standing on or passing through one loses 3 HP. Its passages are blocked until the Miner clears them (2 AP).",
+     "GMNotes": "chal:debris:Falling Debris",
+     "Locked": false,
+     "Grid": false,
+     "Snap": true,
+     "Tooltip": true,
+     "Hands": false,
+     "LuaScript": "",
+     "LuaScriptState": "",
+     "XmlUI": "",
+     "CardID": 300,
+     "CustomDeck": {
+      "3": {
+       "FaceURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/challenge-sheet.9a06fb6021.png",
+       "BackURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/challenge-back.55291b6518.png",
+       "NumWidth": 4,
+       "NumHeight": 2,
+       "BackIsHidden": true,
+       "UniqueBack": false,
+       "Type": 0
+      }
+     },
+     "SidewaysCard": false,
+     "HideWhenFaceDown": true,
+     "Tags": [
+      "challenge"
+     ]
+    },
+    {
+     "GUID": "c30027",
+     "Name": "Card",
+     "Transform": {
+      "posX": 0,
+      "posY": 1.0,
+      "posZ": 0,
+      "rotX": 0.0,
+      "rotY": 180.0,
+      "rotZ": 180.0,
+      "scaleX": 1.3,
+      "scaleY": 1.0,
+      "scaleZ": 1.3
+     },
+     "Nickname": "Flood",
+     "Description": "Place a Flood Token on every revealed Flood Room. Anyone standing on or passing through one loses 1 HP. The Soldier can swim across (2 AP).",
+     "GMNotes": "chal:flood:Flood",
+     "Locked": false,
+     "Grid": false,
+     "Snap": true,
+     "Tooltip": true,
+     "Hands": false,
+     "LuaScript": "",
+     "LuaScriptState": "",
+     "XmlUI": "",
+     "CardID": 301,
+     "CustomDeck": {
+      "3": {
+       "FaceURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/challenge-sheet.9a06fb6021.png",
+       "BackURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/challenge-back.55291b6518.png",
+       "NumWidth": 4,
+       "NumHeight": 2,
+       "BackIsHidden": true,
+       "UniqueBack": false,
+       "Type": 0
+      }
+     },
+     "SidewaysCard": false,
+     "HideWhenFaceDown": true,
+     "Tags": [
+      "challenge"
+     ]
+    },
+    {
+     "GUID": "c30025",
+     "Name": "Card",
+     "Transform": {
+      "posX": 0,
+      "posY": 1.0,
+      "posZ": 0,
+      "rotX": 0.0,
+      "rotY": 180.0,
+      "rotZ": 180.0,
+      "scaleX": 1.3,
+      "scaleY": 1.0,
+      "scaleZ": 1.3
+     },
+     "Nickname": "Flood",
+     "Description": "Place a Flood Token on every revealed Flood Room. Anyone standing on or passing through one loses 1 HP. The Soldier can swim across (2 AP).",
+     "GMNotes": "chal:flood:Flood",
+     "Locked": false,
+     "Grid": false,
+     "Snap": true,
+     "Tooltip": true,
+     "Hands": false,
+     "LuaScript": "",
+     "LuaScriptState": "",
+     "XmlUI": "",
+     "CardID": 301,
+     "CustomDeck": {
+      "3": {
+       "FaceURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/challenge-sheet.9a06fb6021.png",
+       "BackURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/challenge-back.55291b6518.png",
+       "NumWidth": 4,
+       "NumHeight": 2,
+       "BackIsHidden": true,
+       "UniqueBack": false,
+       "Type": 0
+      }
+     },
+     "SidewaysCard": false,
+     "HideWhenFaceDown": true,
+     "Tags": [
+      "challenge"
+     ]
+    },
+    {
+     "GUID": "c30031",
+     "Name": "Card",
+     "Transform": {
+      "posX": 0,
+      "posY": 1.0,
+      "posZ": 0,
+      "rotX": 0.0,
+      "rotY": 180.0,
+      "rotZ": 180.0,
+      "scaleX": 1.3,
+      "scaleY": 1.0,
+      "scaleZ": 1.3
+     },
+     "Nickname": "Monster: Anomaly",
+     "Description": "Place this monster's figure on the nearest free revealed Monster Room. During the next round it moves 1 room toward the nearest player after each player's turn; a player it reaches loses all HP. At the end of that round, discard the card and remove the monster.",
+     "GMNotes": "chal:monster:Anomaly",
+     "Locked": false,
+     "Grid": false,
+     "Snap": true,
+     "Tooltip": true,
+     "Hands": false,
+     "LuaScript": "",
+     "LuaScriptState": "",
+     "XmlUI": "",
+     "CardID": 305,
+     "CustomDeck": {
+      "3": {
+       "FaceURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/challenge-sheet.9a06fb6021.png",
+       "BackURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/challenge-back.55291b6518.png",
+       "NumWidth": 4,
+       "NumHeight": 2,
+       "BackIsHidden": true,
+       "UniqueBack": false,
+       "Type": 0
+      }
+     },
+     "SidewaysCard": false,
+     "HideWhenFaceDown": true,
+     "Tags": [
+      "challenge"
+     ]
+    },
+    {
+     "GUID": "c30030",
+     "Name": "Card",
+     "Transform": {
+      "posX": 0,
+      "posY": 1.0,
+      "posZ": 0,
+      "rotX": 0.0,
+      "rotY": 180.0,
+      "rotZ": 180.0,
+      "scaleX": 1.3,
+      "scaleY": 1.0,
+      "scaleZ": 1.3
+     },
+     "Nickname": "Monster: Scraper",
+     "Description": "Place this monster's figure on the nearest free revealed Monster Room. During the next round it moves 1 room toward the nearest player after each player's turn; a player it reaches loses all HP. At the end of that round, discard the card and remove the monster.",
+     "GMNotes": "chal:monster:Scraper",
+     "Locked": false,
+     "Grid": false,
+     "Snap": true,
+     "Tooltip": true,
+     "Hands": false,
+     "LuaScript": "",
+     "LuaScriptState": "",
+     "XmlUI": "",
+     "CardID": 304,
+     "CustomDeck": {
+      "3": {
+       "FaceURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/challenge-sheet.9a06fb6021.png",
+       "BackURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/challenge-back.55291b6518.png",
+       "NumWidth": 4,
+       "NumHeight": 2,
+       "BackIsHidden": true,
+       "UniqueBack": false,
+       "Type": 0
+      }
+     },
+     "SidewaysCard": false,
+     "HideWhenFaceDown": true,
+     "Tags": [
+      "challenge"
+     ]
+    },
+    {
+     "GUID": "c3002c",
+     "Name": "Card",
+     "Transform": {
+      "posX": 0,
+      "posY": 1.0,
+      "posZ": 0,
+      "rotX": 0.0,
+      "rotY": 180.0,
+      "rotZ": 180.0,
+      "scaleX": 1.3,
+      "scaleY": 1.0,
+      "scaleZ": 1.3
+     },
+     "Nickname": "Black Hole",
+     "Description": "Place a Black Hole Token on every revealed Black Hole Room. Anyone standing on or passing through one loses 2 HP.",
+     "GMNotes": "chal:blackhole:Black Hole",
+     "Locked": false,
+     "Grid": false,
+     "Snap": true,
+     "Tooltip": true,
+     "Hands": false,
+     "LuaScript": "",
+     "LuaScriptState": "",
+     "XmlUI": "",
+     "CardID": 302,
+     "CustomDeck": {
+      "3": {
+       "FaceURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/challenge-sheet.9a06fb6021.png",
+       "BackURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/challenge-back.55291b6518.png",
+       "NumWidth": 4,
+       "NumHeight": 2,
+       "BackIsHidden": true,
+       "UniqueBack": false,
+       "Type": 0
+      }
+     },
+     "SidewaysCard": false,
+     "HideWhenFaceDown": true,
+     "Tags": [
+      "challenge"
+     ]
+    }
+   ],
+   "SidewaysCard": false,
+   "HideWhenFaceDown": true,
+   "Tags": [
+    "chaldeck"
+   ]
+  },
+  {
+   "GUID": "c30034",
+   "Name": "Custom_Tile",
+   "Transform": {
+    "posX": -25.2,
+    "posY": 1.0,
+    "posZ": -15.6,
+    "rotX": 0.0,
+    "rotY": 180.0,
+    "rotZ": 0.0,
+    "scaleX": 0.65,
+    "scaleY": 1.0,
+    "scaleZ": 0.65
+   },
+   "Nickname": "Resource Token",
+   "Description": "Put a Resource Token on it. Collect (1 AP): move the token to the Quota Tracker. Once per tile.",
+   "GMNotes": "",
+   "Locked": false,
+   "Grid": false,
+   "Snap": true,
+   "Tooltip": true,
+   "Hands": false,
+   "LuaScript": "",
+   "LuaScriptState": "",
+   "XmlUI": "",
+   "CustomImage": {
+    "ImageURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/token-resource.6f9efee63b.png",
+    "ImageSecondaryURL": "",
+    "ImageScalar": 1.0,
+    "WidthScale": 0.0,
+    "CustomTile": {
+     "Type": 0,
+     "Thickness": 0.1,
+     "Stackable": true,
+     "Stretch": false
+    }
+   },
+   "Tags": [
+    "token",
+    "resource"
+   ]
+  },
+  {
+   "GUID": "c30035",
+   "Name": "Custom_Tile",
+   "Transform": {
+    "posX": -25.2,
+    "posY": 1.12,
+    "posZ": -15.6,
+    "rotX": 0.0,
+    "rotY": 180.0,
+    "rotZ": 0.0,
+    "scaleX": 0.65,
+    "scaleY": 1.0,
+    "scaleZ": 0.65
+   },
+   "Nickname": "Resource Token",
+   "Description": "Put a Resource Token on it. Collect (1 AP): move the token to the Quota Tracker. Once per tile.",
+   "GMNotes": "",
+   "Locked": false,
+   "Grid": false,
+   "Snap": true,
+   "Tooltip": true,
+   "Hands": false,
+   "LuaScript": "",
+   "LuaScriptState": "",
+   "XmlUI": "",
+   "CustomImage": {
+    "ImageURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/token-resource.6f9efee63b.png",
+    "ImageSecondaryURL": "",
+    "ImageScalar": 1.0,
+    "WidthScale": 0.0,
+    "CustomTile": {
+     "Type": 0,
+     "Thickness": 0.1,
+     "Stackable": true,
+     "Stretch": false
+    }
+   },
+   "Tags": [
+    "token",
+    "resource"
+   ]
+  },
+  {
+   "GUID": "c30036",
+   "Name": "Custom_Tile",
+   "Transform": {
+    "posX": -25.2,
+    "posY": 1.24,
+    "posZ": -15.6,
+    "rotX": 0.0,
+    "rotY": 180.0,
+    "rotZ": 0.0,
+    "scaleX": 0.65,
+    "scaleY": 1.0,
+    "scaleZ": 0.65
+   },
+   "Nickname": "Resource Token",
+   "Description": "Put a Resource Token on it. Collect (1 AP): move the token to the Quota Tracker. Once per tile.",
+   "GMNotes": "",
+   "Locked": false,
+   "Grid": false,
+   "Snap": true,
+   "Tooltip": true,
+   "Hands": false,
+   "LuaScript": "",
+   "LuaScriptState": "",
+   "XmlUI": "",
+   "CustomImage": {
+    "ImageURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/token-resource.6f9efee63b.png",
+    "ImageSecondaryURL": "",
+    "ImageScalar": 1.0,
+    "WidthScale": 0.0,
+    "CustomTile": {
+     "Type": 0,
+     "Thickness": 0.1,
+     "Stackable": true,
+     "Stretch": false
+    }
+   },
+   "Tags": [
+    "token",
+    "resource"
+   ]
+  },
+  {
+   "GUID": "c30037",
+   "Name": "Custom_Tile",
+   "Transform": {
+    "posX": -25.2,
+    "posY": 1.3599999999999999,
+    "posZ": -15.6,
+    "rotX": 0.0,
+    "rotY": 180.0,
+    "rotZ": 0.0,
+    "scaleX": 0.65,
+    "scaleY": 1.0,
+    "scaleZ": 0.65
+   },
+   "Nickname": "Resource Token",
+   "Description": "Put a Resource Token on it. Collect (1 AP): move the token to the Quota Tracker. Once per tile.",
+   "GMNotes": "",
+   "Locked": false,
+   "Grid": false,
+   "Snap": true,
+   "Tooltip": true,
+   "Hands": false,
+   "LuaScript": "",
+   "LuaScriptState": "",
+   "XmlUI": "",
+   "CustomImage": {
+    "ImageURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/token-resource.6f9efee63b.png",
+    "ImageSecondaryURL": "",
+    "ImageScalar": 1.0,
+    "WidthScale": 0.0,
+    "CustomTile": {
+     "Type": 0,
+     "Thickness": 0.1,
+     "Stackable": true,
+     "Stretch": false
+    }
+   },
+   "Tags": [
+    "token",
+    "resource"
+   ]
+  },
+  {
+   "GUID": "c30038",
+   "Name": "Custom_Tile",
+   "Transform": {
+    "posX": -25.2,
+    "posY": 1.48,
+    "posZ": -15.6,
+    "rotX": 0.0,
+    "rotY": 180.0,
+    "rotZ": 0.0,
+    "scaleX": 0.65,
+    "scaleY": 1.0,
+    "scaleZ": 0.65
+   },
+   "Nickname": "Resource Token",
+   "Description": "Put a Resource Token on it. Collect (1 AP): move the token to the Quota Tracker. Once per tile.",
+   "GMNotes": "",
+   "Locked": false,
+   "Grid": false,
+   "Snap": true,
+   "Tooltip": true,
+   "Hands": false,
+   "LuaScript": "",
+   "LuaScriptState": "",
+   "XmlUI": "",
+   "CustomImage": {
+    "ImageURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/token-resource.6f9efee63b.png",
+    "ImageSecondaryURL": "",
+    "ImageScalar": 1.0,
+    "WidthScale": 0.0,
+    "CustomTile": {
+     "Type": 0,
+     "Thickness": 0.1,
+     "Stackable": true,
+     "Stretch": false
+    }
+   },
+   "Tags": [
+    "token",
+    "resource"
+   ]
+  },
+  {
+   "GUID": "c30039",
+   "Name": "Custom_Tile",
+   "Transform": {
+    "posX": -25.2,
+    "posY": 1.6,
+    "posZ": -15.6,
+    "rotX": 0.0,
+    "rotY": 180.0,
+    "rotZ": 0.0,
+    "scaleX": 0.65,
+    "scaleY": 1.0,
+    "scaleZ": 0.65
+   },
+   "Nickname": "Resource Token",
+   "Description": "Put a Resource Token on it. Collect (1 AP): move the token to the Quota Tracker. Once per tile.",
+   "GMNotes": "",
+   "Locked": false,
+   "Grid": false,
+   "Snap": true,
+   "Tooltip": true,
+   "Hands": false,
+   "LuaScript": "",
+   "LuaScriptState": "",
+   "XmlUI": "",
+   "CustomImage": {
+    "ImageURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/token-resource.6f9efee63b.png",
+    "ImageSecondaryURL": "",
+    "ImageScalar": 1.0,
+    "WidthScale": 0.0,
+    "CustomTile": {
+     "Type": 0,
+     "Thickness": 0.1,
+     "Stackable": true,
+     "Stretch": false
+    }
+   },
+   "Tags": [
+    "token",
+    "resource"
+   ]
+  },
+  {
+   "GUID": "c3003a",
+   "Name": "Custom_Tile",
+   "Transform": {
+    "posX": -25.2,
+    "posY": 1.72,
+    "posZ": -15.6,
+    "rotX": 0.0,
+    "rotY": 180.0,
+    "rotZ": 0.0,
+    "scaleX": 0.65,
+    "scaleY": 1.0,
+    "scaleZ": 0.65
+   },
+   "Nickname": "Resource Token",
+   "Description": "Put a Resource Token on it. Collect (1 AP): move the token to the Quota Tracker. Once per tile.",
+   "GMNotes": "",
+   "Locked": false,
+   "Grid": false,
+   "Snap": true,
+   "Tooltip": true,
+   "Hands": false,
+   "LuaScript": "",
+   "LuaScriptState": "",
+   "XmlUI": "",
+   "CustomImage": {
+    "ImageURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/token-resource.6f9efee63b.png",
+    "ImageSecondaryURL": "",
+    "ImageScalar": 1.0,
+    "WidthScale": 0.0,
+    "CustomTile": {
+     "Type": 0,
+     "Thickness": 0.1,
+     "Stackable": true,
+     "Stretch": false
+    }
+   },
+   "Tags": [
+    "token",
+    "resource"
+   ]
+  },
+  {
+   "GUID": "c3003b",
+   "Name": "Custom_Tile",
+   "Transform": {
+    "posX": -25.2,
+    "posY": 1.8399999999999999,
+    "posZ": -15.6,
+    "rotX": 0.0,
+    "rotY": 180.0,
+    "rotZ": 0.0,
+    "scaleX": 0.65,
+    "scaleY": 1.0,
+    "scaleZ": 0.65
+   },
+   "Nickname": "Resource Token",
+   "Description": "Put a Resource Token on it. Collect (1 AP): move the token to the Quota Tracker. Once per tile.",
+   "GMNotes": "",
+   "Locked": false,
+   "Grid": false,
+   "Snap": true,
+   "Tooltip": true,
+   "Hands": false,
+   "LuaScript": "",
+   "LuaScriptState": "",
+   "XmlUI": "",
+   "CustomImage": {
+    "ImageURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/token-resource.6f9efee63b.png",
+    "ImageSecondaryURL": "",
+    "ImageScalar": 1.0,
+    "WidthScale": 0.0,
+    "CustomTile": {
+     "Type": 0,
+     "Thickness": 0.1,
+     "Stackable": true,
+     "Stretch": false
+    }
+   },
+   "Tags": [
+    "token",
+    "resource"
+   ]
+  },
+  {
+   "GUID": "c3003c",
+   "Name": "Custom_Tile",
+   "Transform": {
+    "posX": -23.4,
+    "posY": 1.0,
+    "posZ": -15.6,
+    "rotX": 0.0,
+    "rotY": 180.0,
+    "rotZ": 0.0,
+    "scaleX": 0.65,
+    "scaleY": 1.0,
+    "scaleZ": 0.65
+   },
+   "Nickname": "Flood Token",
+   "Description": "Place a Flood Token on every revealed Flood Room.",
+   "GMNotes": "",
+   "Locked": false,
+   "Grid": false,
+   "Snap": true,
+   "Tooltip": true,
+   "Hands": false,
+   "LuaScript": "",
+   "LuaScriptState": "",
+   "XmlUI": "",
+   "CustomImage": {
+    "ImageURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/token-flood.8fc118e514.png",
+    "ImageSecondaryURL": "",
+    "ImageScalar": 1.0,
+    "WidthScale": 0.0,
+    "CustomTile": {
+     "Type": 0,
+     "Thickness": 0.1,
+     "Stackable": true,
+     "Stretch": false
+    }
+   },
+   "Tags": [
+    "token",
+    "flood"
+   ]
+  },
+  {
+   "GUID": "c3003d",
+   "Name": "Custom_Tile",
+   "Transform": {
+    "posX": -23.4,
+    "posY": 1.12,
+    "posZ": -15.6,
+    "rotX": 0.0,
+    "rotY": 180.0,
+    "rotZ": 0.0,
+    "scaleX": 0.65,
+    "scaleY": 1.0,
+    "scaleZ": 0.65
+   },
+   "Nickname": "Flood Token",
+   "Description": "Place a Flood Token on every revealed Flood Room.",
+   "GMNotes": "",
+   "Locked": false,
+   "Grid": false,
+   "Snap": true,
+   "Tooltip": true,
+   "Hands": false,
+   "LuaScript": "",
+   "LuaScriptState": "",
+   "XmlUI": "",
+   "CustomImage": {
+    "ImageURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/token-flood.8fc118e514.png",
+    "ImageSecondaryURL": "",
+    "ImageScalar": 1.0,
+    "WidthScale": 0.0,
+    "CustomTile": {
+     "Type": 0,
+     "Thickness": 0.1,
+     "Stackable": true,
+     "Stretch": false
+    }
+   },
+   "Tags": [
+    "token",
+    "flood"
+   ]
+  },
+  {
+   "GUID": "c3003e",
+   "Name": "Custom_Tile",
+   "Transform": {
+    "posX": -23.4,
+    "posY": 1.24,
+    "posZ": -15.6,
+    "rotX": 0.0,
+    "rotY": 180.0,
+    "rotZ": 0.0,
+    "scaleX": 0.65,
+    "scaleY": 1.0,
+    "scaleZ": 0.65
+   },
+   "Nickname": "Flood Token",
+   "Description": "Place a Flood Token on every revealed Flood Room.",
+   "GMNotes": "",
+   "Locked": false,
+   "Grid": false,
+   "Snap": true,
+   "Tooltip": true,
+   "Hands": false,
+   "LuaScript": "",
+   "LuaScriptState": "",
+   "XmlUI": "",
+   "CustomImage": {
+    "ImageURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/token-flood.8fc118e514.png",
+    "ImageSecondaryURL": "",
+    "ImageScalar": 1.0,
+    "WidthScale": 0.0,
+    "CustomTile": {
+     "Type": 0,
+     "Thickness": 0.1,
+     "Stackable": true,
+     "Stretch": false
+    }
+   },
+   "Tags": [
+    "token",
+    "flood"
+   ]
+  },
+  {
+   "GUID": "c3003f",
+   "Name": "Custom_Tile",
+   "Transform": {
+    "posX": -23.4,
+    "posY": 1.3599999999999999,
+    "posZ": -15.6,
+    "rotX": 0.0,
+    "rotY": 180.0,
+    "rotZ": 0.0,
+    "scaleX": 0.65,
+    "scaleY": 1.0,
+    "scaleZ": 0.65
+   },
+   "Nickname": "Flood Token",
+   "Description": "Place a Flood Token on every revealed Flood Room.",
+   "GMNotes": "",
+   "Locked": false,
+   "Grid": false,
+   "Snap": true,
+   "Tooltip": true,
+   "Hands": false,
+   "LuaScript": "",
+   "LuaScriptState": "",
+   "XmlUI": "",
+   "CustomImage": {
+    "ImageURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/token-flood.8fc118e514.png",
+    "ImageSecondaryURL": "",
+    "ImageScalar": 1.0,
+    "WidthScale": 0.0,
+    "CustomTile": {
+     "Type": 0,
+     "Thickness": 0.1,
+     "Stackable": true,
+     "Stretch": false
+    }
+   },
+   "Tags": [
+    "token",
+    "flood"
+   ]
+  },
+  {
+   "GUID": "c30040",
+   "Name": "Custom_Tile",
+   "Transform": {
+    "posX": -21.599999999999998,
+    "posY": 1.0,
+    "posZ": -15.6,
+    "rotX": 0.0,
+    "rotY": 180.0,
+    "rotZ": 0.0,
+    "scaleX": 0.65,
+    "scaleY": 1.0,
+    "scaleZ": 0.65
+   },
+   "Nickname": "Debris Token",
+   "Description": "Place a Debris Token on every revealed Falling Debris Room.",
+   "GMNotes": "",
+   "Locked": false,
+   "Grid": false,
+   "Snap": true,
+   "Tooltip": true,
+   "Hands": false,
+   "LuaScript": "",
+   "LuaScriptState": "",
+   "XmlUI": "",
+   "CustomImage": {
+    "ImageURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/token-debris.1dccc0e3ec.png",
+    "ImageSecondaryURL": "",
+    "ImageScalar": 1.0,
+    "WidthScale": 0.0,
+    "CustomTile": {
+     "Type": 0,
+     "Thickness": 0.1,
+     "Stackable": true,
+     "Stretch": false
+    }
+   },
+   "Tags": [
+    "token",
+    "debris"
+   ]
+  },
+  {
+   "GUID": "c30041",
+   "Name": "Custom_Tile",
+   "Transform": {
+    "posX": -21.599999999999998,
+    "posY": 1.12,
+    "posZ": -15.6,
+    "rotX": 0.0,
+    "rotY": 180.0,
+    "rotZ": 0.0,
+    "scaleX": 0.65,
+    "scaleY": 1.0,
+    "scaleZ": 0.65
+   },
+   "Nickname": "Debris Token",
+   "Description": "Place a Debris Token on every revealed Falling Debris Room.",
+   "GMNotes": "",
+   "Locked": false,
+   "Grid": false,
+   "Snap": true,
+   "Tooltip": true,
+   "Hands": false,
+   "LuaScript": "",
+   "LuaScriptState": "",
+   "XmlUI": "",
+   "CustomImage": {
+    "ImageURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/token-debris.1dccc0e3ec.png",
+    "ImageSecondaryURL": "",
+    "ImageScalar": 1.0,
+    "WidthScale": 0.0,
+    "CustomTile": {
+     "Type": 0,
+     "Thickness": 0.1,
+     "Stackable": true,
+     "Stretch": false
+    }
+   },
+   "Tags": [
+    "token",
+    "debris"
+   ]
+  },
+  {
+   "GUID": "c30042",
+   "Name": "Custom_Tile",
+   "Transform": {
+    "posX": -21.599999999999998,
+    "posY": 1.24,
+    "posZ": -15.6,
+    "rotX": 0.0,
+    "rotY": 180.0,
+    "rotZ": 0.0,
+    "scaleX": 0.65,
+    "scaleY": 1.0,
+    "scaleZ": 0.65
+   },
+   "Nickname": "Debris Token",
+   "Description": "Place a Debris Token on every revealed Falling Debris Room.",
+   "GMNotes": "",
+   "Locked": false,
+   "Grid": false,
+   "Snap": true,
+   "Tooltip": true,
+   "Hands": false,
+   "LuaScript": "",
+   "LuaScriptState": "",
+   "XmlUI": "",
+   "CustomImage": {
+    "ImageURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/token-debris.1dccc0e3ec.png",
+    "ImageSecondaryURL": "",
+    "ImageScalar": 1.0,
+    "WidthScale": 0.0,
+    "CustomTile": {
+     "Type": 0,
+     "Thickness": 0.1,
+     "Stackable": true,
+     "Stretch": false
+    }
+   },
+   "Tags": [
+    "token",
+    "debris"
+   ]
+  },
+  {
+   "GUID": "c30043",
+   "Name": "Custom_Tile",
+   "Transform": {
+    "posX": -21.599999999999998,
+    "posY": 1.3599999999999999,
+    "posZ": -15.6,
+    "rotX": 0.0,
+    "rotY": 180.0,
+    "rotZ": 0.0,
+    "scaleX": 0.65,
+    "scaleY": 1.0,
+    "scaleZ": 0.65
+   },
+   "Nickname": "Debris Token",
+   "Description": "Place a Debris Token on every revealed Falling Debris Room.",
+   "GMNotes": "",
+   "Locked": false,
+   "Grid": false,
+   "Snap": true,
+   "Tooltip": true,
+   "Hands": false,
+   "LuaScript": "",
+   "LuaScriptState": "",
+   "XmlUI": "",
+   "CustomImage": {
+    "ImageURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/token-debris.1dccc0e3ec.png",
+    "ImageSecondaryURL": "",
+    "ImageScalar": 1.0,
+    "WidthScale": 0.0,
+    "CustomTile": {
+     "Type": 0,
+     "Thickness": 0.1,
+     "Stackable": true,
+     "Stretch": false
+    }
+   },
+   "Tags": [
+    "token",
+    "debris"
+   ]
+  },
+  {
+   "GUID": "c30044",
+   "Name": "Custom_Tile",
+   "Transform": {
+    "posX": -19.799999999999997,
+    "posY": 1.0,
+    "posZ": -15.6,
+    "rotX": 0.0,
+    "rotY": 180.0,
+    "rotZ": 0.0,
+    "scaleX": 0.65,
+    "scaleY": 1.0,
+    "scaleZ": 0.65
+   },
+   "Nickname": "Black Hole Token",
+   "Description": "Place a Black Hole Token on every revealed Black Hole Room.",
+   "GMNotes": "",
+   "Locked": false,
+   "Grid": false,
+   "Snap": true,
+   "Tooltip": true,
+   "Hands": false,
+   "LuaScript": "",
+   "LuaScriptState": "",
+   "XmlUI": "",
+   "CustomImage": {
+    "ImageURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/token-blackhole.937c29f684.png",
+    "ImageSecondaryURL": "",
+    "ImageScalar": 1.0,
+    "WidthScale": 0.0,
+    "CustomTile": {
+     "Type": 0,
+     "Thickness": 0.1,
+     "Stackable": true,
+     "Stretch": false
+    }
+   },
+   "Tags": [
+    "token",
+    "blackhole"
+   ]
+  },
+  {
+   "GUID": "c30045",
+   "Name": "Custom_Tile",
+   "Transform": {
+    "posX": -19.799999999999997,
+    "posY": 1.12,
+    "posZ": -15.6,
+    "rotX": 0.0,
+    "rotY": 180.0,
+    "rotZ": 0.0,
+    "scaleX": 0.65,
+    "scaleY": 1.0,
+    "scaleZ": 0.65
+   },
+   "Nickname": "Black Hole Token",
+   "Description": "Place a Black Hole Token on every revealed Black Hole Room.",
+   "GMNotes": "",
+   "Locked": false,
+   "Grid": false,
+   "Snap": true,
+   "Tooltip": true,
+   "Hands": false,
+   "LuaScript": "",
+   "LuaScriptState": "",
+   "XmlUI": "",
+   "CustomImage": {
+    "ImageURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/token-blackhole.937c29f684.png",
+    "ImageSecondaryURL": "",
+    "ImageScalar": 1.0,
+    "WidthScale": 0.0,
+    "CustomTile": {
+     "Type": 0,
+     "Thickness": 0.1,
+     "Stackable": true,
+     "Stretch": false
+    }
+   },
+   "Tags": [
+    "token",
+    "blackhole"
+   ]
+  },
+  {
+   "GUID": "c30046",
+   "Name": "Custom_Tile",
+   "Transform": {
+    "posX": -19.799999999999997,
+    "posY": 1.24,
+    "posZ": -15.6,
+    "rotX": 0.0,
+    "rotY": 180.0,
+    "rotZ": 0.0,
+    "scaleX": 0.65,
+    "scaleY": 1.0,
+    "scaleZ": 0.65
+   },
+   "Nickname": "Black Hole Token",
+   "Description": "Place a Black Hole Token on every revealed Black Hole Room.",
+   "GMNotes": "",
+   "Locked": false,
+   "Grid": false,
+   "Snap": true,
+   "Tooltip": true,
+   "Hands": false,
+   "LuaScript": "",
+   "LuaScriptState": "",
+   "XmlUI": "",
+   "CustomImage": {
+    "ImageURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/token-blackhole.937c29f684.png",
+    "ImageSecondaryURL": "",
+    "ImageScalar": 1.0,
+    "WidthScale": 0.0,
+    "CustomTile": {
+     "Type": 0,
+     "Thickness": 0.1,
+     "Stackable": true,
+     "Stretch": false
+    }
+   },
+   "Tags": [
+    "token",
+    "blackhole"
+   ]
+  },
+  {
+   "GUID": "c30047",
+   "Name": "Custom_Tile",
+   "Transform": {
+    "posX": -19.799999999999997,
+    "posY": 1.3599999999999999,
+    "posZ": -15.6,
+    "rotX": 0.0,
+    "rotY": 180.0,
+    "rotZ": 0.0,
+    "scaleX": 0.65,
+    "scaleY": 1.0,
+    "scaleZ": 0.65
+   },
+   "Nickname": "Black Hole Token",
+   "Description": "Place a Black Hole Token on every revealed Black Hole Room.",
+   "GMNotes": "",
+   "Locked": false,
+   "Grid": false,
+   "Snap": true,
+   "Tooltip": true,
+   "Hands": false,
+   "LuaScript": "",
+   "LuaScriptState": "",
+   "XmlUI": "",
+   "CustomImage": {
+    "ImageURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/token-blackhole.937c29f684.png",
+    "ImageSecondaryURL": "",
+    "ImageScalar": 1.0,
+    "WidthScale": 0.0,
+    "CustomTile": {
+     "Type": 0,
+     "Thickness": 0.1,
+     "Stackable": true,
+     "Stretch": false
+    }
+   },
+   "Tags": [
+    "token",
+    "blackhole"
+   ]
+  },
+  {
+   "GUID": "c30048",
+   "Name": "Custom_Tile",
+   "Transform": {
+    "posX": -18.0,
+    "posY": 1.0,
+    "posZ": -15.6,
+    "rotX": 0.0,
+    "rotY": 180.0,
+    "rotZ": 0.0,
+    "scaleX": 0.65,
+    "scaleY": 1.0,
+    "scaleZ": 0.65
+   },
+   "Nickname": "Earthquake Token",
+   "Description": "Place an Earthquake Token on every revealed Earthquake Room.",
+   "GMNotes": "",
+   "Locked": false,
+   "Grid": false,
+   "Snap": true,
+   "Tooltip": true,
+   "Hands": false,
+   "LuaScript": "",
+   "LuaScriptState": "",
+   "XmlUI": "",
+   "CustomImage": {
+    "ImageURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/token-earthquake.4b33ecef86.png",
+    "ImageSecondaryURL": "",
+    "ImageScalar": 1.0,
+    "WidthScale": 0.0,
+    "CustomTile": {
+     "Type": 0,
+     "Thickness": 0.1,
+     "Stackable": true,
+     "Stretch": false
+    }
+   },
+   "Tags": [
+    "token",
+    "earthquake"
+   ]
+  },
+  {
+   "GUID": "c30049",
+   "Name": "Custom_Tile",
+   "Transform": {
+    "posX": -18.0,
+    "posY": 1.12,
+    "posZ": -15.6,
+    "rotX": 0.0,
+    "rotY": 180.0,
+    "rotZ": 0.0,
+    "scaleX": 0.65,
+    "scaleY": 1.0,
+    "scaleZ": 0.65
+   },
+   "Nickname": "Earthquake Token",
+   "Description": "Place an Earthquake Token on every revealed Earthquake Room.",
+   "GMNotes": "",
+   "Locked": false,
+   "Grid": false,
+   "Snap": true,
+   "Tooltip": true,
+   "Hands": false,
+   "LuaScript": "",
+   "LuaScriptState": "",
+   "XmlUI": "",
+   "CustomImage": {
+    "ImageURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/token-earthquake.4b33ecef86.png",
+    "ImageSecondaryURL": "",
+    "ImageScalar": 1.0,
+    "WidthScale": 0.0,
+    "CustomTile": {
+     "Type": 0,
+     "Thickness": 0.1,
+     "Stackable": true,
+     "Stretch": false
+    }
+   },
+   "Tags": [
+    "token",
+    "earthquake"
+   ]
+  },
+  {
+   "GUID": "c3004a",
+   "Name": "Custom_Tile",
+   "Transform": {
+    "posX": -18.0,
+    "posY": 1.24,
+    "posZ": -15.6,
+    "rotX": 0.0,
+    "rotY": 180.0,
+    "rotZ": 0.0,
+    "scaleX": 0.65,
+    "scaleY": 1.0,
+    "scaleZ": 0.65
+   },
+   "Nickname": "Earthquake Token",
+   "Description": "Place an Earthquake Token on every revealed Earthquake Room.",
+   "GMNotes": "",
+   "Locked": false,
+   "Grid": false,
+   "Snap": true,
+   "Tooltip": true,
+   "Hands": false,
+   "LuaScript": "",
+   "LuaScriptState": "",
+   "XmlUI": "",
+   "CustomImage": {
+    "ImageURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/token-earthquake.4b33ecef86.png",
+    "ImageSecondaryURL": "",
+    "ImageScalar": 1.0,
+    "WidthScale": 0.0,
+    "CustomTile": {
+     "Type": 0,
+     "Thickness": 0.1,
+     "Stackable": true,
+     "Stretch": false
+    }
+   },
+   "Tags": [
+    "token",
+    "earthquake"
+   ]
+  },
+  {
+   "GUID": "c3004b",
+   "Name": "Die_6",
+   "Transform": {
+    "posX": -13.6,
+    "posY": 1.5,
+    "posZ": -15.4,
+    "rotX": 0.0,
+    "rotY": 180.0,
+    "rotZ": 0.0,
+    "scaleX": 1.0,
+    "scaleY": 1.0,
+    "scaleZ": 1.0
+   },
+   "Nickname": "Die",
+   "Description": "Earthquake: 1-3 lose 2 HP, 4-6 no damage.",
+   "GMNotes": "",
+   "Locked": false,
+   "Grid": false,
+   "Snap": true,
+   "Tooltip": true,
+   "Hands": false,
+   "LuaScript": "",
+   "LuaScriptState": "",
+   "XmlUI": ""
+  },
+  {
+   "GUID": "c3004c",
+   "Name": "Custom_Tile",
+   "Transform": {
+    "posX": 19.5,
+    "posY": 1.0,
+    "posZ": -14.8,
+    "rotX": 0.0,
+    "rotY": 180.0,
+    "rotZ": 0.0,
+    "scaleX": 2.7,
+    "scaleY": 1.0,
+    "scaleZ": 2.7
+   },
+   "Nickname": "Quota Tracker",
+   "Description": "The team's shared Resource Pool. Collect 8 Resource Points to unlock the evacuation.",
+   "GMNotes": "",
+   "Locked": true,
+   "Grid": false,
+   "Snap": true,
+   "Tooltip": true,
+   "Hands": false,
+   "LuaScript": "",
+   "LuaScriptState": "",
+   "XmlUI": "",
+   "CustomImage": {
+    "ImageURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/quota.476a8569d8.png",
+    "ImageSecondaryURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/quota-back.7f18acb724.png",
+    "ImageScalar": 1.0,
+    "WidthScale": 0.0,
+    "CustomTile": {
+     "Type": 3,
+     "Thickness": 0.06,
+     "Stackable": false,
+     "Stretch": true
+    }
+   },
+   "AttachedSnapPoints": [
+    {
+     "Position": {
+      "x": 0.839,
+      "y": 0.1,
+      "z": -0.286
+     }
+    },
+    {
+     "Position": {
+      "x": 0.277,
+      "y": 0.1,
+      "z": -0.286
+     }
+    },
+    {
+     "Position": {
+      "x": -0.282,
+      "y": 0.1,
+      "z": -0.286
+     }
+    },
+    {
+     "Position": {
+      "x": -0.842,
+      "y": 0.1,
+      "z": -0.286
+     }
+    },
+    {
+     "Position": {
+      "x": 0.839,
+      "y": 0.1,
+      "z": 0.28
+     }
+    },
+    {
+     "Position": {
+      "x": 0.277,
+      "y": 0.1,
+      "z": 0.28
+     }
+    },
+    {
+     "Position": {
+      "x": -0.282,
+      "y": 0.1,
+      "z": 0.28
+     }
+    },
+    {
+     "Position": {
+      "x": -0.842,
+      "y": 0.1,
+      "z": 0.28
+     }
+    }
+   ],
+   "Tags": [
+    "quota"
+   ]
+  },
+  {
+   "GUID": "c3004d",
+   "Name": "Custom_Tile",
+   "Transform": {
+    "posX": 0.0,
+    "posY": 1.0,
+    "posZ": -15.6,
+    "rotX": 0.0,
+    "rotY": 180,
+    "rotZ": 0.0,
+    "scaleX": 2.5,
+    "scaleY": 1.0,
+    "scaleZ": 2.5
+   },
+   "Nickname": "Soldier — 4 HP",
+   "Description": "Team Support. Can protect teammates and take some of their damage (up to 2 HP). Can swim across flooded tiles (2 AP).",
+   "GMNotes": "Soldier",
+   "Locked": true,
+   "Grid": false,
+   "Snap": true,
+   "Tooltip": true,
+   "Hands": false,
+   "LuaScript": "",
+   "LuaScriptState": "",
+   "XmlUI": "",
+   "CustomImage": {
+    "ImageURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/sheet-soldier.e4c2fd0119.png",
+    "ImageSecondaryURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/sheet-back.3855e39e2c.png",
+    "ImageScalar": 1.0,
+    "WidthScale": 0.0,
+    "CustomTile": {
+     "Type": 3,
+     "Thickness": 0.06,
+     "Stackable": false,
+     "Stretch": true
+    }
+   },
+   "AttachedSnapPoints": [
+    {
+     "Position": {
+      "x": -0.312,
+      "y": 0.1,
+      "z": -0.328
+     }
+    },
+    {
+     "Position": {
+      "x": -0.607,
+      "y": 0.1,
+      "z": -0.328
+     }
+    },
+    {
+     "Position": {
+      "x": -0.902,
+      "y": 0.1,
+      "z": -0.328
+     }
+    },
+    {
+     "Position": {
+      "x": -1.198,
+      "y": 0.1,
+      "z": -0.328
+     }
+    }
+   ],
+   "Tags": [
+    "sheet"
+   ]
+  },
+  {
+   "GUID": "c3004e",
+   "Name": "Custom_Tile",
+   "Transform": {
+    "posX": 5.96,
+    "posY": 1.0,
+    "posZ": -15.6,
+    "rotX": 0.0,
+    "rotY": 180,
+    "rotZ": 0.0,
+    "scaleX": 2.2,
+    "scaleY": 1.0,
+    "scaleZ": 2.2
+   },
+   "Nickname": "Action Reference",
+   "Description": "3 AP a turn. Move 1, Explore 1, Run 2, Heal 2, Collect 1. Unused AP is lost.",
+   "GMNotes": "",
+   "Locked": false,
+   "Grid": false,
+   "Snap": true,
+   "Tooltip": true,
+   "Hands": false,
+   "LuaScript": "",
+   "LuaScriptState": "",
+   "XmlUI": "",
+   "CustomImage": {
+    "ImageURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/reference.c86ce00ce2.png",
+    "ImageSecondaryURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/reference-back.2ee7a3d468.png",
+    "ImageScalar": 1.0,
+    "WidthScale": 0.0,
+    "CustomTile": {
+     "Type": 3,
+     "Thickness": 0.04,
+     "Stackable": false,
+     "Stretch": true
+    }
+   },
+   "Tags": [
+    "reference"
+   ]
+  },
+  {
+   "GUID": "c3004f",
+   "Name": "Custom_Token",
+   "Transform": {
+    "posX": 2.994,
+    "posY": 1.2,
+    "posZ": -14.779,
+    "rotX": 0.0,
+    "rotY": 180,
+    "rotZ": 0.0,
+    "scaleX": 0.181,
+    "scaleY": 1.0,
+    "scaleZ": 0.181
+   },
+   "Nickname": "Soldier HP",
+   "Description": "Sits on the heart of Soldier's current HP. Starts on heart 4.",
+   "GMNotes": "Soldier",
+   "Locked": false,
+   "Grid": false,
+   "Snap": true,
+   "Tooltip": true,
+   "Hands": false,
+   "LuaScript": "",
+   "LuaScriptState": "",
+   "XmlUI": "",
+   "CustomImage": {
+    "ImageURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/hp-soldier.b872445301.png",
+    "ImageSecondaryURL": "",
+    "ImageScalar": 1.0,
+    "WidthScale": 0.0,
+    "CustomToken": {
+     "Thickness": 0.15,
+     "MergeDistancePixels": 15.0,
+     "StandUp": false,
+     "Stackable": false
+    }
+   },
+   "Tags": [
+    "hp"
+   ]
+  },
+  {
+   "GUID": "c30050",
+   "Name": "HandTrigger",
+   "Transform": {
+    "posX": 0.0,
+    "posY": 4.8,
+    "posZ": -21.0,
+    "rotX": 0.0,
+    "rotY": 0,
+    "rotZ": 0.0,
+    "scaleX": 11.8,
+    "scaleY": 9.2,
+    "scaleZ": 4.9
+   },
+   "Nickname": "",
+   "Description": "",
+   "GMNotes": "",
+   "Locked": false,
+   "Grid": false,
+   "Snap": true,
+   "Tooltip": true,
+   "Hands": false,
+   "LuaScript": "",
+   "LuaScriptState": "",
+   "XmlUI": "",
+   "FogColor": "Red"
+  },
+  {
+   "GUID": "c30051",
+   "Name": "Figurine_Custom",
+   "Transform": {
+    "posX": -0.9,
+    "posY": 1.6,
+    "posZ": -0.9,
+    "rotX": 0.0,
+    "rotY": 180,
+    "rotZ": 0.0,
+    "scaleX": 0.7,
+    "scaleY": 1.0,
+    "scaleZ": 0.7
+   },
+   "Nickname": "Soldier",
+   "Description": "Team Support. Can protect teammates and take some of their damage (up to 2 HP). Can swim across flooded tiles (2 AP).",
+   "GMNotes": "Soldier",
+   "Locked": false,
+   "Grid": false,
+   "Snap": true,
+   "Tooltip": true,
+   "Hands": false,
+   "LuaScript": "",
+   "LuaScriptState": "",
+   "XmlUI": "",
+   "CustomImage": {
+    "ImageURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/figure-soldier.acfc07f1ba.png",
+    "ImageSecondaryURL": "",
+    "ImageScalar": 1.0,
+    "WidthScale": 0.0
+   },
+   "Tags": [
+    "figure",
+    "character"
+   ]
+  },
+  {
+   "GUID": "c30052",
+   "Name": "Custom_Tile",
+   "Transform": {
+    "posX": -25.6,
+    "posY": 1.0,
+    "posZ": 0.0,
+    "rotX": 0.0,
+    "rotY": 270,
+    "rotZ": 0.0,
+    "scaleX": 2.5,
+    "scaleY": 1.0,
+    "scaleZ": 2.5
+   },
+   "Nickname": "Miner — 3 HP",
+   "Description": "Demolition. Can break walls to create new passages between rooms (2 AP). Can clear passages blocked by debris and remove the Falling Debris effect (2 AP).",
+   "GMNotes": "Miner",
+   "Locked": true,
+   "Grid": false,
+   "Snap": true,
+   "Tooltip": true,
+   "Hands": false,
+   "LuaScript": "",
+   "LuaScriptState": "",
+   "XmlUI": "",
+   "CustomImage": {
+    "ImageURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/sheet-miner.1b0fb0d026.png",
+    "ImageSecondaryURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/sheet-back.3855e39e2c.png",
+    "ImageScalar": 1.0,
+    "WidthScale": 0.0,
+    "CustomTile": {
+     "Type": 3,
+     "Thickness": 0.06,
+     "Stackable": false,
+     "Stretch": true
+    }
+   },
+   "AttachedSnapPoints": [
+    {
+     "Position": {
+      "x": -0.41,
+      "y": 0.1,
+      "z": -0.339
+     }
+    },
+    {
+     "Position": {
+      "x": -0.705,
+      "y": 0.1,
+      "z": -0.339
+     }
+    },
+    {
+     "Position": {
+      "x": -1.017,
+      "y": 0.1,
+      "z": -0.339
+     }
+    }
+   ],
+   "Tags": [
+    "sheet"
+   ]
+  },
+  {
+   "GUID": "c30053",
+   "Name": "Custom_Tile",
+   "Transform": {
+    "posX": -25.6,
+    "posY": 1.0,
+    "posZ": -5.96,
+    "rotX": 0.0,
+    "rotY": 270,
+    "rotZ": 0.0,
+    "scaleX": 2.2,
+    "scaleY": 1.0,
+    "scaleZ": 2.2
+   },
+   "Nickname": "Action Reference",
+   "Description": "3 AP a turn. Move 1, Explore 1, Run 2, Heal 2, Collect 1. Unused AP is lost.",
+   "GMNotes": "",
+   "Locked": false,
+   "Grid": false,
+   "Snap": true,
+   "Tooltip": true,
+   "Hands": false,
+   "LuaScript": "",
+   "LuaScriptState": "",
+   "XmlUI": "",
+   "CustomImage": {
+    "ImageURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/reference.c86ce00ce2.png",
+    "ImageSecondaryURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/reference-back.2ee7a3d468.png",
+    "ImageScalar": 1.0,
+    "WidthScale": 0.0,
+    "CustomTile": {
+     "Type": 3,
+     "Thickness": 0.04,
+     "Stackable": false,
+     "Stretch": true
+    }
+   },
+   "Tags": [
+    "reference"
+   ]
+  },
+  {
+   "GUID": "c30054",
+   "Name": "Custom_Token",
+   "Transform": {
+    "posX": -24.753,
+    "posY": 1.2,
+    "posZ": -2.542,
+    "rotX": 0.0,
+    "rotY": 270,
+    "rotZ": 0.0,
+    "scaleX": 0.181,
+    "scaleY": 1.0,
+    "scaleZ": 0.181
+   },
+   "Nickname": "Miner HP",
+   "Description": "Sits on the heart of Miner's current HP. Starts on heart 3.",
+   "GMNotes": "Miner",
+   "Locked": false,
+   "Grid": false,
+   "Snap": true,
+   "Tooltip": true,
+   "Hands": false,
+   "LuaScript": "",
+   "LuaScriptState": "",
+   "XmlUI": "",
+   "CustomImage": {
+    "ImageURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/hp-miner.60a8e858b6.png",
+    "ImageSecondaryURL": "",
+    "ImageScalar": 1.0,
+    "WidthScale": 0.0,
+    "CustomToken": {
+     "Thickness": 0.15,
+     "MergeDistancePixels": 15.0,
+     "StandUp": false,
+     "Stackable": false
+    }
+   },
+   "Tags": [
+    "hp"
+   ]
+  },
+  {
+   "GUID": "c30055",
+   "Name": "HandTrigger",
+   "Transform": {
+    "posX": -31.0,
+    "posY": 4.8,
+    "posZ": 0.0,
+    "rotX": 0.0,
+    "rotY": 90,
+    "rotZ": 0.0,
+    "scaleX": 11.8,
+    "scaleY": 9.2,
+    "scaleZ": 4.9
+   },
+   "Nickname": "",
+   "Description": "",
+   "GMNotes": "",
+   "Locked": false,
+   "Grid": false,
+   "Snap": true,
+   "Tooltip": true,
+   "Hands": false,
+   "LuaScript": "",
+   "LuaScriptState": "",
+   "XmlUI": "",
+   "FogColor": "Orange"
+  },
+  {
+   "GUID": "c30056",
+   "Name": "Figurine_Custom",
+   "Transform": {
+    "posX": -0.9,
+    "posY": 1.6,
+    "posZ": 0.9,
+    "rotX": 0.0,
+    "rotY": 180,
+    "rotZ": 0.0,
+    "scaleX": 0.7,
+    "scaleY": 1.0,
+    "scaleZ": 0.7
+   },
+   "Nickname": "Miner",
+   "Description": "Demolition. Can break walls to create new passages between rooms (2 AP). Can clear passages blocked by debris and remove the Falling Debris effect (2 AP).",
+   "GMNotes": "Miner",
+   "Locked": false,
+   "Grid": false,
+   "Snap": true,
+   "Tooltip": true,
+   "Hands": false,
+   "LuaScript": "",
+   "LuaScriptState": "",
+   "XmlUI": "",
+   "CustomImage": {
+    "ImageURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/figure-miner.8bb52e5c21.png",
+    "ImageSecondaryURL": "",
+    "ImageScalar": 1.0,
+    "WidthScale": 0.0
+   },
+   "Tags": [
+    "figure",
+    "character"
+   ]
+  },
+  {
+   "GUID": "c30057",
+   "Name": "Custom_Tile",
+   "Transform": {
+    "posX": 0.0,
+    "posY": 1.0,
+    "posZ": 15.6,
+    "rotX": 0.0,
+    "rotY": 0,
+    "rotZ": 0.0,
+    "scaleX": 2.5,
+    "scaleY": 1.0,
+    "scaleZ": 2.5
+   },
+   "Nickname": "Doctor — 3 HP",
+   "Description": "Medical. Healing costs 1 AP instead of 2. Passive: can restore 1 HP to a teammate in the same room.",
+   "GMNotes": "Doctor",
+   "Locked": true,
+   "Grid": false,
+   "Snap": true,
+   "Tooltip": true,
+   "Hands": false,
+   "LuaScript": "",
+   "LuaScriptState": "",
+   "XmlUI": "",
+   "CustomImage": {
+    "ImageURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/sheet-doctor.baa2ca02ef.png",
+    "ImageSecondaryURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/sheet-back.3855e39e2c.png",
+    "ImageScalar": 1.0,
+    "WidthScale": 0.0,
+    "CustomTile": {
+     "Type": 3,
+     "Thickness": 0.06,
+     "Stackable": false,
+     "Stretch": true
+    }
+   },
+   "AttachedSnapPoints": [
+    {
+     "Position": {
+      "x": -0.417,
+      "y": 0.1,
+      "z": -0.332
+     }
+    },
+    {
+     "Position": {
+      "x": -0.715,
+      "y": 0.1,
+      "z": -0.332
+     }
+    },
+    {
+     "Position": {
+      "x": -1.013,
+      "y": 0.1,
+      "z": -0.332
+     }
+    }
+   ],
+   "Tags": [
+    "sheet"
+   ]
+  },
+  {
+   "GUID": "c30058",
+   "Name": "Custom_Tile",
+   "Transform": {
+    "posX": -5.96,
+    "posY": 1.0,
+    "posZ": 15.6,
+    "rotX": 0.0,
+    "rotY": 0,
+    "rotZ": 0.0,
+    "scaleX": 2.2,
+    "scaleY": 1.0,
+    "scaleZ": 2.2
+   },
+   "Nickname": "Action Reference",
+   "Description": "3 AP a turn. Move 1, Explore 1, Run 2, Heal 2, Collect 1. Unused AP is lost.",
+   "GMNotes": "",
+   "Locked": false,
+   "Grid": false,
+   "Snap": true,
+   "Tooltip": true,
+   "Hands": false,
+   "LuaScript": "",
+   "LuaScriptState": "",
+   "XmlUI": "",
+   "CustomImage": {
+    "ImageURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/reference.c86ce00ce2.png",
+    "ImageSecondaryURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/reference-back.2ee7a3d468.png",
+    "ImageScalar": 1.0,
+    "WidthScale": 0.0,
+    "CustomTile": {
+     "Type": 3,
+     "Thickness": 0.04,
+     "Stackable": false,
+     "Stretch": true
+    }
+   },
+   "Tags": [
+    "reference"
+   ]
+  },
+  {
+   "GUID": "c30059",
+   "Name": "Custom_Token",
+   "Transform": {
+    "posX": -2.534,
+    "posY": 1.2,
+    "posZ": 14.769,
+    "rotX": 0.0,
+    "rotY": 0,
+    "rotZ": 0.0,
+    "scaleX": 0.181,
+    "scaleY": 1.0,
+    "scaleZ": 0.181
+   },
+   "Nickname": "Doctor HP",
+   "Description": "Sits on the heart of Doctor's current HP. Starts on heart 3.",
+   "GMNotes": "Doctor",
+   "Locked": false,
+   "Grid": false,
+   "Snap": true,
+   "Tooltip": true,
+   "Hands": false,
+   "LuaScript": "",
+   "LuaScriptState": "",
+   "XmlUI": "",
+   "CustomImage": {
+    "ImageURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/hp-doctor.1305dde27e.png",
+    "ImageSecondaryURL": "",
+    "ImageScalar": 1.0,
+    "WidthScale": 0.0,
+    "CustomToken": {
+     "Thickness": 0.15,
+     "MergeDistancePixels": 15.0,
+     "StandUp": false,
+     "Stackable": false
+    }
+   },
+   "Tags": [
+    "hp"
+   ]
+  },
+  {
+   "GUID": "c3005a",
+   "Name": "HandTrigger",
+   "Transform": {
+    "posX": 0.0,
+    "posY": 4.8,
+    "posZ": 21.0,
+    "rotX": 0.0,
+    "rotY": 180,
+    "rotZ": 0.0,
+    "scaleX": 11.8,
+    "scaleY": 9.2,
+    "scaleZ": 4.9
+   },
+   "Nickname": "",
+   "Description": "",
+   "GMNotes": "",
+   "Locked": false,
+   "Grid": false,
+   "Snap": true,
+   "Tooltip": true,
+   "Hands": false,
+   "LuaScript": "",
+   "LuaScriptState": "",
+   "XmlUI": "",
+   "FogColor": "Green"
+  },
+  {
+   "GUID": "c3005b",
+   "Name": "Figurine_Custom",
+   "Transform": {
+    "posX": 0.9,
+    "posY": 1.6,
+    "posZ": 0.9,
+    "rotX": 0.0,
+    "rotY": 180,
+    "rotZ": 0.0,
+    "scaleX": 0.7,
+    "scaleY": 1.0,
+    "scaleZ": 0.7
+   },
+   "Nickname": "Doctor",
+   "Description": "Medical. Healing costs 1 AP instead of 2. Passive: can restore 1 HP to a teammate in the same room.",
+   "GMNotes": "Doctor",
+   "Locked": false,
+   "Grid": false,
+   "Snap": true,
+   "Tooltip": true,
+   "Hands": false,
+   "LuaScript": "",
+   "LuaScriptState": "",
+   "XmlUI": "",
+   "CustomImage": {
+    "ImageURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/figure-doctor.b30f771f0a.png",
+    "ImageSecondaryURL": "",
+    "ImageScalar": 1.0,
+    "WidthScale": 0.0
+   },
+   "Tags": [
+    "figure",
+    "character"
+   ]
+  },
+  {
+   "GUID": "c3005c",
+   "Name": "Custom_Tile",
+   "Transform": {
+    "posX": 25.6,
+    "posY": 1.0,
+    "posZ": 0.0,
+    "rotX": 0.0,
+    "rotY": 90,
+    "rotZ": 0.0,
+    "scaleX": 2.5,
+    "scaleY": 1.0,
+    "scaleZ": 2.5
+   },
+   "Nickname": "Scout — 3 HP",
+   "Description": "Explorer. Can give 1 AP to another player once per round. Passive: can look at the next room tile before it is revealed.",
+   "GMNotes": "Scout",
+   "Locked": true,
+   "Grid": false,
+   "Snap": true,
+   "Tooltip": true,
+   "Hands": false,
+   "LuaScript": "",
+   "LuaScriptState": "",
+   "XmlUI": "",
+   "CustomImage": {
+    "ImageURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/sheet-scout.5081a8bd3e.png",
+    "ImageSecondaryURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/sheet-back.3855e39e2c.png",
+    "ImageScalar": 1.0,
+    "WidthScale": 0.0,
+    "CustomTile": {
+     "Type": 3,
+     "Thickness": 0.06,
+     "Stackable": false,
+     "Stretch": true
+    }
+   },
+   "AttachedSnapPoints": [
+    {
+     "Position": {
+      "x": -0.41,
+      "y": 0.1,
+      "z": -0.339
+     }
+    },
+    {
+     "Position": {
+      "x": -0.705,
+      "y": 0.1,
+      "z": -0.339
+     }
+    },
+    {
+     "Position": {
+      "x": -1.017,
+      "y": 0.1,
+      "z": -0.339
+     }
+    }
+   ],
+   "Tags": [
+    "sheet"
+   ]
+  },
+  {
+   "GUID": "c3005d",
+   "Name": "Custom_Tile",
+   "Transform": {
+    "posX": 25.6,
+    "posY": 1.0,
+    "posZ": 5.96,
+    "rotX": 0.0,
+    "rotY": 90,
+    "rotZ": 0.0,
+    "scaleX": 2.2,
+    "scaleY": 1.0,
+    "scaleZ": 2.2
+   },
+   "Nickname": "Action Reference",
+   "Description": "3 AP a turn. Move 1, Explore 1, Run 2, Heal 2, Collect 1. Unused AP is lost.",
+   "GMNotes": "",
+   "Locked": false,
+   "Grid": false,
+   "Snap": true,
+   "Tooltip": true,
+   "Hands": false,
+   "LuaScript": "",
+   "LuaScriptState": "",
+   "XmlUI": "",
+   "CustomImage": {
+    "ImageURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/reference.c86ce00ce2.png",
+    "ImageSecondaryURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/reference-back.2ee7a3d468.png",
+    "ImageScalar": 1.0,
+    "WidthScale": 0.0,
+    "CustomTile": {
+     "Type": 3,
+     "Thickness": 0.04,
+     "Stackable": false,
+     "Stretch": true
+    }
+   },
+   "Tags": [
+    "reference"
+   ]
+  },
+  {
+   "GUID": "c3005e",
+   "Name": "Custom_Token",
+   "Transform": {
+    "posX": 24.753,
+    "posY": 1.2,
+    "posZ": 2.542,
+    "rotX": 0.0,
+    "rotY": 90,
+    "rotZ": 0.0,
+    "scaleX": 0.181,
+    "scaleY": 1.0,
+    "scaleZ": 0.181
+   },
+   "Nickname": "Scout HP",
+   "Description": "Sits on the heart of Scout's current HP. Starts on heart 3.",
+   "GMNotes": "Scout",
+   "Locked": false,
+   "Grid": false,
+   "Snap": true,
+   "Tooltip": true,
+   "Hands": false,
+   "LuaScript": "",
+   "LuaScriptState": "",
+   "XmlUI": "",
+   "CustomImage": {
+    "ImageURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/hp-scout.566cfca0c1.png",
+    "ImageSecondaryURL": "",
+    "ImageScalar": 1.0,
+    "WidthScale": 0.0,
+    "CustomToken": {
+     "Thickness": 0.15,
+     "MergeDistancePixels": 15.0,
+     "StandUp": false,
+     "Stackable": false
+    }
+   },
+   "Tags": [
+    "hp"
+   ]
+  },
+  {
+   "GUID": "c3005f",
+   "Name": "HandTrigger",
+   "Transform": {
+    "posX": 31.0,
+    "posY": 4.8,
+    "posZ": 0.0,
+    "rotX": 0.0,
+    "rotY": 270,
+    "rotZ": 0.0,
+    "scaleX": 11.8,
+    "scaleY": 9.2,
+    "scaleZ": 4.9
+   },
+   "Nickname": "",
+   "Description": "",
+   "GMNotes": "",
+   "Locked": false,
+   "Grid": false,
+   "Snap": true,
+   "Tooltip": true,
+   "Hands": false,
+   "LuaScript": "",
+   "LuaScriptState": "",
+   "XmlUI": "",
+   "FogColor": "White"
+  },
+  {
+   "GUID": "c30060",
+   "Name": "Figurine_Custom",
+   "Transform": {
+    "posX": 0.9,
+    "posY": 1.6,
+    "posZ": -0.9,
+    "rotX": 0.0,
+    "rotY": 180,
+    "rotZ": 0.0,
+    "scaleX": 0.7,
+    "scaleY": 1.0,
+    "scaleZ": 0.7
+   },
+   "Nickname": "Scout",
+   "Description": "Explorer. Can give 1 AP to another player once per round. Passive: can look at the next room tile before it is revealed.",
+   "GMNotes": "Scout",
+   "Locked": false,
+   "Grid": false,
+   "Snap": true,
+   "Tooltip": true,
+   "Hands": false,
+   "LuaScript": "",
+   "LuaScriptState": "",
+   "XmlUI": "",
+   "CustomImage": {
+    "ImageURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/figure-scout.267345d464.png",
+    "ImageSecondaryURL": "",
+    "ImageScalar": 1.0,
+    "WidthScale": 0.0
+   },
+   "Tags": [
+    "figure",
+    "character"
+   ]
+  },
+  {
+   "GUID": "c30061",
+   "Name": "Figurine_Custom",
+   "Transform": {
+    "posX": -25.0,
+    "posY": 1.6,
+    "posZ": -11.6,
+    "rotX": 0.0,
+    "rotY": 180,
+    "rotZ": 0.0,
+    "scaleX": 0.7,
+    "scaleY": 1.0,
+    "scaleZ": 0.7
+   },
+   "Nickname": "Monster: Scraper",
+   "Description": "Place this monster's figure on the nearest free revealed Monster Room. During the next round it moves 1 room toward the nearest player after each player's turn; a player it reaches loses all HP. At the end of that round, discard the card and remove the monster.",
+   "GMNotes": "Scraper",
+   "Locked": false,
+   "Grid": false,
+   "Snap": true,
+   "Tooltip": true,
+   "Hands": false,
+   "LuaScript": "",
+   "LuaScriptState": "",
+   "XmlUI": "",
+   "CustomImage": {
+    "ImageURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/figure-scraper.19ec7de42f.png",
+    "ImageSecondaryURL": "",
+    "ImageScalar": 1.0,
+    "WidthScale": 0.0
+   },
+   "Tags": [
+    "figure",
+    "monster"
+   ]
+  },
+  {
+   "GUID": "c30062",
+   "Name": "Figurine_Custom",
+   "Transform": {
+    "posX": -23.2,
+    "posY": 1.6,
+    "posZ": -11.6,
+    "rotX": 0.0,
+    "rotY": 180,
+    "rotZ": 0.0,
+    "scaleX": 0.7,
+    "scaleY": 1.0,
+    "scaleZ": 0.7
+   },
+   "Nickname": "Monster: Anomaly",
+   "Description": "Place this monster's figure on the nearest free revealed Monster Room. During the next round it moves 1 room toward the nearest player after each player's turn; a player it reaches loses all HP. At the end of that round, discard the card and remove the monster.",
+   "GMNotes": "Anomaly",
+   "Locked": false,
+   "Grid": false,
+   "Snap": true,
+   "Tooltip": true,
+   "Hands": false,
+   "LuaScript": "",
+   "LuaScriptState": "",
+   "XmlUI": "",
+   "CustomImage": {
+    "ImageURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/figure-anomaly.4424410f0b.png",
+    "ImageSecondaryURL": "",
+    "ImageScalar": 1.0,
+    "WidthScale": 0.0
+   },
+   "Tags": [
+    "figure",
+    "monster"
+   ]
+  },
+  {
+   "GUID": "c30063",
+   "Name": "Figurine_Custom",
+   "Transform": {
+    "posX": -21.4,
+    "posY": 1.6,
+    "posZ": -11.6,
+    "rotX": 0.0,
+    "rotY": 180,
+    "rotZ": 0.0,
+    "scaleX": 0.7,
+    "scaleY": 1.0,
+    "scaleZ": 0.7
+   },
+   "Nickname": "Monster: Carrier",
+   "Description": "Place this monster's figure on the nearest free revealed Monster Room. During the next round it moves 1 room toward the nearest player after each player's turn; a player it reaches loses all HP. At the end of that round, discard the card and remove the monster.",
+   "GMNotes": "Carrier",
+   "Locked": false,
+   "Grid": false,
+   "Snap": true,
+   "Tooltip": true,
+   "Hands": false,
+   "LuaScript": "",
+   "LuaScriptState": "",
+   "XmlUI": "",
+   "CustomImage": {
+    "ImageURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/figure-carrier.3ec4002611.png",
+    "ImageSecondaryURL": "",
+    "ImageScalar": 1.0,
+    "WidthScale": 0.0
+   },
+   "Tags": [
+    "figure",
+    "monster"
+   ]
+  },
+  {
+   "GUID": "c30064",
+   "Name": "Custom_Model",
+   "Transform": {
+    "posX": -13.5,
+    "posY": 1.0,
+    "posZ": 15.0,
+    "rotX": 0.0,
+    "rotY": 0,
+    "rotZ": 0.0,
+    "scaleX": 1.0,
+    "scaleY": 1.0,
+    "scaleZ": 1.0
+   },
+   "Nickname": "NULLWAKE",
+   "Description": "Cooperative sci-fi survival for 2-4 players. 31 room tiles, 18 challenge cards, 23 room tokens, 4 character sheets, 1 quota tracker, 4 action reference cards, 7 figures, 4 HP tokens, 1 die, 1 rulebook.",
+   "GMNotes": "",
+   "Locked": false,
+   "Grid": false,
+   "Snap": true,
+   "Tooltip": true,
+   "Hands": false,
+   "LuaScript": "",
+   "LuaScriptState": "",
+   "XmlUI": "",
+   "CustomMesh": {
+    "MeshURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/box.bbb057649a.obj",
+    "DiffuseURL": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/box.8ded40cc05.png",
+    "NormalURL": "",
+    "ColliderURL": "",
+    "Convex": true,
+    "MaterialIndex": 3,
+    "TypeIndex": 0,
+    "CastShadows": true,
+    "CustomShader": {
+     "SpecularColor": {
+      "r": 1.0,
+      "g": 1.0,
+      "b": 1.0
+     },
+     "SpecularIntensity": 0.05,
+     "SpecularSharpness": 3.0,
+     "FresnelStrength": 0.0
+    }
+   },
+   "Tags": [
+    "box"
+   ]
+  },
+  {
+   "GUID": "c30065",
+   "Name": "Custom_PDF",
+   "Transform": {
+    "posX": 24.6,
+    "posY": 1.2,
+    "posZ": 14.4,
+    "rotX": 0.0,
+    "rotY": 180,
+    "rotZ": 0.0,
+    "scaleX": 1.45,
+    "scaleY": 1.0,
+    "scaleZ": 1.45
+   },
+   "Nickname": "NULLWAKE Rulebook",
+   "Description": "The complete rulebook, 16 pages. Scroll the pages with the arrows above it.",
+   "GMNotes": "",
+   "Locked": false,
+   "Grid": false,
+   "Snap": true,
+   "Tooltip": true,
+   "Hands": false,
+   "LuaScript": "",
+   "LuaScriptState": "",
+   "XmlUI": "",
+   "CustomPDF": {
+    "PDFUrl": "/Users/yavuzboradagtekin/Library/Tabletop Simulator/Mods/nullwake-v3/rulebook.7b0fd04236.pdf",
+    "PDFPassword": "",
+    "PDFPage": 0,
+    "PDFPageOffset": 0
+   },
+   "Tags": [
+    "rulebook"
+   ]
+  }
+ ]
+}

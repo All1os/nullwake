@@ -1,5 +1,17 @@
 # Changelog
 
+## v3.0 (2026-12-15)
+
+A new game: NULLWAKE is now cooperative, as in the team's rulebook of December 2026 (folder `coop/`). The real-time
+game (v2.6, `realtime/`) stays in the repository but is no longer played.
+
+- 2-4 players, Doctor, Miner, Soldier and Scout, each with 3 AP a turn; no dice for actions.
+- The station is built from 31 room tiles as players explore; the Exit Tile is always the bottom of the deck.
+- An 18-card Challenge Deck is the timer: hazards (Falling Debris, Flood, Black Hole, Earthquake) and three monsters.
+- The crew wins together: 8 Resource Points on the Quota Tracker and everyone on the Exit before the deck runs out.
+- Every piece is the team's printed drawing, with the box, the rulebook as a PDF, and buttons for setup and the
+  Challenge Phase.
+
 ## v2.6 (2026-11-07)
 
 The table now looks like the printed game:
